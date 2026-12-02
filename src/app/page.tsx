@@ -911,7 +911,7 @@ export default function TCGVaultApp() {
                       const img = detailCard.imageUrl || detailCard.image_url;
                       if (img) setZoomedImg(img);
                     }}
-                    className="group relative w-28 h-40 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center text-xs font-bold text-slate-400 cursor-zoom-in"
+                    className="group relative w-32 h-44 sm:w-28 sm:h-40 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center text-xs font-bold text-slate-400 cursor-zoom-in"
                     title="Klik untuk memperbesar foto kartu"
                   >
                     {(detailCard.imageUrl || detailCard.image_url) ? (
@@ -1496,7 +1496,7 @@ export default function TCGVaultApp() {
           <img
             src={zoomedImg}
             alt="Zoomed Card"
-            className="max-h-[88vh] max-w-[92vw] rounded-2xl object-contain shadow-2xl"
+            className="w-[82vw] max-w-[360px] sm:w-auto sm:min-w-[320px] sm:max-w-[460px] max-h-[82vh] rounded-2xl object-contain shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           />
         </div>
