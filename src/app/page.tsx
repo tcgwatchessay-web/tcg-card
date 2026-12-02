@@ -15,6 +15,7 @@ const SOURCES = [
   { id: "ALL", label: "Semua" },
   { id: "EBAY", label: "eBay" },
   { id: "SNKRDUNK", label: "SNKRDUNK" },
+  { id: "TCGPLAYER", label: "TCGplayer" },
   { id: "COLLECTR", label: "Collectr" },
 ];
 
@@ -93,6 +94,7 @@ function getPriceForGrade(rawPrice: number, grade: string) {
 function getSourceBadge(src: string) {
   if (src === "EBAY") return "bg-blue-100 text-blue-700";
   if (src === "SNKRDUNK") return "bg-rose-100 text-rose-700";
+  if (src === "TCGPLAYER") return "bg-emerald-100 text-emerald-700";
   if (src === "COLLECTR") return "bg-violet-100 text-violet-700";
   return "bg-slate-100 text-slate-700";
 }
@@ -761,13 +763,15 @@ export default function TCGVaultApp() {
 
   const isDetailJP = (detailCard?.lang || detailCard?.language || "EN") === "JP";
   const detailSourcesList = isDetailJP
-    ? SOURCES
+    ? SOURCES.filter((s) => s.id !== "TCGPLAYER")
     : SOURCES.filter((s) => s.id !== "SNKRDUNK");
 
   const fallbackGradePrice = getPriceForGrade(detailCard?.rawPrice || detailCard?.targetPrice || 85000, detailGrade);
   const activeMarketPrice =
-    detailSource === "SNKRDUNK" && isDetailJP && marketData?.platformMedians?.SNKRDUNK
-      ? marketData.platformMedians.SNKRDUNK
+    detailSource === "SNKRDUNK" && isDetailJP
+      ? marketData?.platformMedians?.SNKRDUNK || 0
+      : detailSource === "TCGPLAYER" && !isDetailJP
+      ? marketData?.platformMedians?.TCGPLAYER || fallbackGradePrice
       : detailSource === "COLLECTR" && marketData?.platformMedians?.COLLECTR
       ? marketData.platformMedians.COLLECTR
       : marketData?.platformMedians?.EBAY || marketData?.marketPriceIdr || fallbackGradePrice;
@@ -775,6 +779,8 @@ export default function TCGVaultApp() {
   const activeTop3 =
     detailSource === "SNKRDUNK" && isDetailJP
       ? marketData?.snkrdunkTop3 || []
+      : detailSource === "TCGPLAYER" && !isDetailJP
+      ? marketData?.tcgplayerTop3 || []
       : marketData?.ebayTop3 || [];
 
   const chartPts = marketData?.chartSeries?.[chartRange] || marketData?.chartPoints || [
@@ -1216,15 +1222,29 @@ export default function TCGVaultApp() {
                       <span className="text-[10px] font-bold uppercase tracking-wider text-blue-600 bg-blue-50 px-2 py-0.5 rounded">
                         {detailSource === "COLLECTR"
                           ? `Market Index Collectr (${detailGrade})`
+                          : detailSource === "TCGPLAYER" && !isDetailJP
+                          ? `Market Price TCGplayer (${detailGrade})`
                           : `Median 3 Last Sold ${detailSource === "SNKRDUNK" && isDetailJP ? "SNKRDUNK" : "eBay"} (${detailGrade})`}
                       </span>
                       <div className="text-2xl font-black text-slate-900 mt-1">
-                        {marketLoading ? "Menghitung..." : formatIDR(activeMarketPrice)}
+                        {marketLoading
+                          ? "Menghitung..."
+                          : detailSource === "SNKRDUNK" && isDetailJP && activeMarketPrice <= 0
+                          ? "Belum ada data"
+                          : formatIDR(activeMarketPrice)}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-[11px] text-slate-400">
-                        {marketData?.isLiveEbay
+                        {detailSource === "SNKRDUNK" && isDetailJP
+                          ? marketData?.isLiveSnkrdunk
+                            ? "✓ SNKRDUNK Live"
+                            : "SNKRDUNK JP"
+                          : detailSource === "TCGPLAYER" && !isDetailJP
+                          ? marketData?.isLiveTcgplayer
+                            ? "✓ TCGplayer Live"
+                            : "Estimasi TCGplayer"
+                          : marketData?.isLiveEbay
                           ? marketData?.fromCache
                             ? "✓ eBay Aktual (Cache)"
                             : "✓ eBay Aktual (Live)"
@@ -1234,12 +1254,30 @@ export default function TCGVaultApp() {
                         type="button"
                         onClick={() => setMarketRefreshTick((t) => t + 1)}
                         disabled={marketLoading}
-                        title="Tarik ulang data terbaru dari eBay"
+                        title="Tarik ulang data terbaru"
                         className="p-1 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-blue-600 transition disabled:opacity-50"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${marketLoading ? "animate-spin" : ""}`} />
                       </button>
-                      {marketData?.ebaySearchUrl && (
+                      {detailSource === "SNKRDUNK" && isDetailJP && marketData?.snkrdunkUrl ? (
+                        <a
+                          href={marketData.snkrdunkUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[11px] font-bold text-rose-600 hover:underline flex items-center gap-0.5"
+                        >
+                          Cek SNKRDUNK <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : detailSource === "TCGPLAYER" && !isDetailJP && marketData?.tcgplayerUrl ? (
+                        <a
+                          href={marketData.tcgplayerUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[11px] font-bold text-emerald-600 hover:underline flex items-center gap-0.5"
+                        >
+                          Cek TCGplayer <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : marketData?.ebaySearchUrl ? (
                         <a
                           href={marketData.ebaySearchUrl}
                           target="_blank"
@@ -1248,7 +1286,7 @@ export default function TCGVaultApp() {
                         >
                           Cek eBay <ExternalLink className="w-3 h-3" />
                         </a>
-                      )}
+                      ) : null}
                     </div>
                   </div>
 
@@ -1263,7 +1301,11 @@ export default function TCGVaultApp() {
                           className="bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded-xl p-2 transition"
                         >
                           <div className="text-[9px] font-bold text-slate-400">
-                            {eItem.source === "SNKRDUNK" ? "SNKRDUNK" : "eBay"} Sold #{idx + 1}
+                            {eItem.source === "SNKRDUNK"
+                              ? `SNKRDUNK #${idx + 1}`
+                              : eItem.source === "TCGPLAYER"
+                              ? eItem.time
+                              : `eBay Sold #${idx + 1}`}
                           </div>
                           <div className="text-xs font-extrabold text-slate-900 mt-0.5">{formatShortIDR(eItem.price)}</div>
                           <div className="text-[9px] text-slate-500">{eItem.date}</div>
@@ -1423,8 +1465,30 @@ export default function TCGVaultApp() {
                       </div>
                     ) : filteredMarketHistory.length === 0 ? (
                       <div className="p-6 text-center text-xs text-slate-500 space-y-2">
-                        <p>Belum ada data transaksi sold live yang cocok untuk grade {detailGrade}.</p>
-                        {marketData?.ebaySearchUrl && (
+                        <p>
+                          {detailSource === "TCGPLAYER"
+                            ? `TCGplayer tidak menyediakan riwayat sold publik untuk grade ${detailGrade} (hanya harga market index).`
+                            : `Belum ada data transaksi sold live di ${detailSource === "SNKRDUNK" ? "SNKRDUNK" : "eBay"} untuk grade ${detailGrade}.`}
+                        </p>
+                        {detailSource === "SNKRDUNK" && marketData?.snkrdunkUrl ? (
+                          <a
+                            href={marketData.snkrdunkUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-rose-600 font-bold hover:underline"
+                          >
+                            Lihat Trading History di SNKRDUNK <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : detailSource === "TCGPLAYER" && marketData?.tcgplayerUrl ? (
+                          <a
+                            href={marketData.tcgplayerUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-emerald-600 font-bold hover:underline"
+                          >
+                            Buka Halaman Kartu di TCGplayer <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : marketData?.ebaySearchUrl ? (
                           <a
                             href={marketData.ebaySearchUrl}
                             target="_blank"
@@ -1433,7 +1497,7 @@ export default function TCGVaultApp() {
                           >
                             Lihat langsung di eBay Sold <ExternalLink className="w-3 h-3" />
                           </a>
-                        )}
+                        ) : null}
                       </div>
                     ) : (
                       filteredMarketHistory.map((h: any, idx: number) => (
