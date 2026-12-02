@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import {
   Home, Box, Plus, ReceiptText, Wallet, Search, X, ChevronLeft,
   ChevronRight, TrendingUp, Layers, Package, Pencil, Trash2,
-  Download, Lock, ExternalLink, Loader2, Upload, Image as ImageIcon
+  Download, Lock, ExternalLink, Loader2, Upload, Image as ImageIcon, ZoomIn
 } from "lucide-react";
 
 const TODAY = new Date().toISOString().slice(0, 10);
@@ -14,7 +14,6 @@ const SOURCES = [
   { id: "ALL", label: "Semua" },
   { id: "EBAY", label: "eBay" },
   { id: "SNKRDUNK", label: "SNKRDUNK" },
-  { id: "TCGPLAYER", label: "TCGplayer" },
   { id: "COLLECTR", label: "Collectr" },
 ];
 
@@ -47,19 +46,19 @@ const GRADING_SCALE: Record<string, string[]> = {
 
 const GRADE_MULTIPLIERS: Record<string, number> = {
   RAW: 1.0,
-  "PSA 10": 3.4,
-  "CGC 10": 3.15,
-  "BGS 10": 5.6,
-  "PSA 9": 1.85,
-  "CGC 9.5": 2.25,
-  "PSA 8": 1.35,
-  "PSA 7": 1.15,
-  "PSA 6": 0.95,
-  "PSA 5": 0.8,
-  "PSA 4": 0.68,
-  "PSA 3": 0.56,
-  "PSA 2": 0.45,
-  "PSA 1": 0.38,
+  "PSA 10": 3.15,
+  "CGC 10": 2.85,
+  "BGS 10": 5.2,
+  "PSA 9": 1.65,
+  "CGC 9.5": 2.05,
+  "PSA 8": 1.25,
+  "PSA 7": 1.05,
+  "PSA 6": 0.85,
+  "PSA 5": 0.72,
+  "PSA 4": 0.6,
+  "PSA 3": 0.5,
+  "PSA 2": 0.4,
+  "PSA 1": 0.32,
 };
 
 function formatIDR(n: number) {
@@ -85,16 +84,15 @@ function getPriceForGrade(rawPrice: number, grade: string) {
   const base = Math.max(50000, Number(rawPrice || 250000));
   if (GRADE_MULTIPLIERS[grade]) return Math.round(base * GRADE_MULTIPLIERS[grade]);
   const g = String(grade || "").toUpperCase();
-  if (g.includes("BLACK LABEL") || g.includes("PRISTINE")) return Math.round(base * 5.8);
-  if (g.includes("10")) return Math.round(base * 3.2);
-  if (g.includes("9.5")) return Math.round(base * 2.25);
-  if (g.includes("9")) return Math.round(base * 1.8);
+  if (g.includes("BLACK LABEL") || g.includes("PRISTINE")) return Math.round(base * 5.2);
+  if (g.includes("10")) return Math.round(base * 3.15);
+  if (g.includes("9.5")) return Math.round(base * 2.05);
+  if (g.includes("9")) return Math.round(base * 1.65);
   return base;
 }
 function getSourceBadge(src: string) {
   if (src === "EBAY") return "bg-blue-100 text-blue-700";
   if (src === "SNKRDUNK") return "bg-rose-100 text-rose-700";
-  if (src === "TCGPLAYER") return "bg-emerald-100 text-emerald-700";
   if (src === "COLLECTR") return "bg-violet-100 text-violet-700";
   return "bg-slate-100 text-slate-700";
 }
@@ -121,12 +119,17 @@ export default function TCGVaultApp() {
 
   // Detail & Market API states
   const [detailCard, setDetailCard] = useState<any>(null);
-  const [detailOrigin, setDetailOrigin] = useState<"search" | "collection">("collection");
+  const [detailOrigin, setDetailOrigin] = useState<"search" | "collection" | "home">("collection");
   const [detailGrade, setDetailGrade] = useState("RAW");
   const [detailSource, setDetailSource] = useState("ALL");
   const [detailSort, setDetailSort] = useState("NEWEST");
+  const [chartRange, setChartRange] = useState<"1M" | "3M" | "1Y">("3M");
   const [marketData, setMarketData] = useState<any>(null);
   const [marketLoading, setMarketLoading] = useState(false);
+  const [zoomedImg, setZoomedImg] = useState<string | null>(null);
+
+  // Simpan posisi scroll agar saat kembali dari detail tidak ngulang dari atas
+  const savedScrollYRef = useRef<number>(0);
 
   // Collection filters
   const [colSearch, setColSearch] = useState("");
@@ -185,7 +188,7 @@ export default function TCGVaultApp() {
     localStorage.setItem("tcgvault_v31_batches", JSON.stringify(batches));
   }, [cards, sales, transactions, batches, hydrated]);
 
-  // Fetch Market Data (Median 3 Last Sold eBay + Grafik + Multi-Source) saat buka detail / ganti grade
+  // Fetch Market Data saat buka detail / ganti grade
   useEffect(() => {
     if (page !== "detail" || !detailCard) return;
     let cancelled = false;
@@ -193,7 +196,8 @@ export default function TCGVaultApp() {
       setMarketLoading(true);
       try {
         const rawBase = detailCard.rawPrice || detailCard.targetPrice || 250000;
-        const url = `/api/market?name=${encodeURIComponent(detailCard.name || "")}&number=${encodeURIComponent(detailCard.number || "")}&grade=${encodeURIComponent(detailGrade)}&rawPrice=${rawBase}`;
+        const lang = detailCard.lang || detailCard.language || "EN";
+        const url = `/api/market?name=${encodeURIComponent(detailCard.name || "")}&number=${encodeURIComponent(detailCard.number || detailCard.card_number || "")}&grade=${encodeURIComponent(detailGrade)}&lang=${encodeURIComponent(lang)}&rawPrice=${rawBase}`;
         const res = await fetch(url);
         const json = await res.json();
         if (!cancelled) setMarketData(json);
@@ -206,6 +210,26 @@ export default function TCGVaultApp() {
     loadMarket();
     return () => { cancelled = true; };
   }, [page, detailCard, detailGrade]);
+
+  function openDetail(card: any, origin: "search" | "collection" | "home", initialGrade = "RAW") {
+    savedScrollYRef.current = window.scrollY;
+    setDetailCard(card);
+    setDetailOrigin(origin);
+    setDetailGrade(initialGrade);
+    setDetailSource("ALL");
+    setChartRange("3M");
+    setPage("detail");
+    window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+  }
+
+  function closeDetail() {
+    const targetPage = detailOrigin === "search" ? "search" : detailOrigin === "home" ? "home" : tab;
+    setPage(targetPage);
+    const y = savedScrollYRef.current;
+    requestAnimationFrame(() => {
+      window.scrollTo({ top: y, behavior: "instant" as ScrollBehavior });
+    });
+  }
 
   function notify(msg: string) {
     setToast(msg);
@@ -258,13 +282,13 @@ export default function TCGVaultApp() {
     setFComp("PSA");
     setFGradeVal(defaultGrade.startsWith("PSA ") ? defaultGrade.replace("PSA ", "") : "10");
     setFName(pf.name || "");
-    setFSet(pf.set || "");
+    setFSet(pf.set || pf.set_name || "");
     setFQty(ex ? String(ex.quantity) : "1");
     setFBuy(ex ? formatDots(ex.baseBuyPrice) : "");
-    const suggestedPrice = marketData?.marketPriceIdr && prefill ? marketData.marketPriceIdr : pf.rawPrice ? getPriceForGrade(pf.rawPrice, defaultGrade) : 0;
+    const suggestedPrice = activeMarketPrice && prefill ? activeMarketPrice : pf.rawPrice ? getPriceForGrade(pf.rawPrice, defaultGrade) : 0;
     setFTarget(ex ? formatDots(ex.targetPrice) : suggestedPrice ? formatDots(suggestedPrice) : "");
     setFBatch(ex?.batchId || "");
-    setFImg(pf.imageUrl || "");
+    setFImg(pf.imageUrl || pf.image_url || "");
     setFAvg(ex ? Boolean(ex.averageCost) : type === "BOX" || type === "PACK");
     setShowAddModal(true);
   }
@@ -450,9 +474,28 @@ export default function TCGVaultApp() {
   const totalExp = transactions.filter((t) => t.type === "EXPENSE").reduce((s, t) => s + t.amount, 0);
   const netProfit = totalInc > 0 ? totalInc - totalExp : 0;
 
-  // Hitung data grafik & history untuk Detail Page
-  const activeMarketPrice = marketData?.marketPriceIdr || getPriceForGrade(detailCard?.rawPrice || detailCard?.targetPrice || 250000, detailGrade);
-  const chartPts = marketData?.chartPoints || [
+  // Platform tersedia sesuai bahasa kartu: EN -> Semua, eBay, Collectr; JP -> Semua, eBay, SNKRDUNK, Collectr
+  const isDetailJP = (detailCard?.lang || detailCard?.language || "EN") === "JP";
+  const detailSourcesList = isDetailJP
+    ? SOURCES
+    : SOURCES.filter((s) => s.id !== "SNKRDUNK");
+
+  // Harga median dinamis sesuai platform yang dipilih ("ALL" tetap pakai eBay)
+  const fallbackGradePrice = getPriceForGrade(detailCard?.rawPrice || detailCard?.targetPrice || 250000, detailGrade);
+  const activeMarketPrice =
+    detailSource === "SNKRDUNK" && isDetailJP && marketData?.platformMedians?.SNKRDUNK
+      ? marketData.platformMedians.SNKRDUNK
+      : detailSource === "COLLECTR" && marketData?.platformMedians?.COLLECTR
+      ? marketData.platformMedians.COLLECTR
+      : marketData?.platformMedians?.EBAY || marketData?.marketPriceIdr || fallbackGradePrice;
+
+  const activeTop3 =
+    detailSource === "SNKRDUNK" && isDetailJP
+      ? marketData?.snkrdunkTop3 || []
+      : marketData?.ebayTop3 || [];
+
+  // Grafik berdasarkan pilihan 1M (Bulan Ini), 3M (3 Bulan), 1Y (1 Tahun)
+  const chartPts = marketData?.chartSeries?.[chartRange] || marketData?.chartPoints || [
     { month: "Jun", price: Math.round(activeMarketPrice * 0.85) },
     { month: "Jul", price: Math.round(activeMarketPrice * 0.89) },
     { month: "Agu", price: Math.round(activeMarketPrice * 0.92) },
@@ -470,13 +513,17 @@ export default function TCGVaultApp() {
   });
   const polylineStr = svgPoints.map((pt: any) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
 
-  const filteredMarketHistory = (marketData?.history || [])
-    .filter((h: any) => detailSource === "ALL" || h.source === detailSource)
-    .sort((a: any, b: any) => {
-      if (detailSort === "HIGHEST") return b.price - a.price;
-      if (detailSort === "LOWEST") return a.price - b.price;
-      return (b.sortTs || 0) - (a.sortTs || 0);
-    });
+  // Last Sold hanya dari platform sold aktual (Collectr tidak masuk daftar sold)
+  const filteredMarketHistory =
+    detailSource === "COLLECTR"
+      ? []
+      : (marketData?.history || [])
+          .filter((h: any) => detailSource === "ALL" || h.source === detailSource)
+          .sort((a: any, b: any) => {
+            if (detailSort === "HIGHEST") return b.price - a.price;
+            if (detailSort === "LOWEST") return a.price - b.price;
+            return (b.sortTs || 0) - (a.sortTs || 0);
+          });
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -547,7 +594,7 @@ export default function TCGVaultApp() {
         </div>
       </header>
 
-      {/* MAIN RESPONSIVE CONTAINER (Lebar di Laptop, Rapi di Mobile dengan padding bawah agar tidak tertutup fixed nav) */}
+      {/* MAIN RESPONSIVE CONTAINER */}
       <main className="flex-1 w-full max-w-7xl mx-auto pb-24 md:pb-10">
         {/* HOME */}
         {page === "home" && (
@@ -629,12 +676,13 @@ export default function TCGVaultApp() {
                     {activeCards.map((c) => (
                       <div
                         key={c.id}
-                        onClick={() => {
-                          setDetailCard(c);
-                          setDetailOrigin("collection");
-                          setDetailGrade(DETAIL_GRADES.some((g) => g.id === c.condition) ? c.condition : "RAW");
-                          setPage("detail");
-                        }}
+                        onClick={() =>
+                          openDetail(
+                            c,
+                            "home",
+                            DETAIL_GRADES.some((g) => g.id === c.condition) ? c.condition : "RAW"
+                          )
+                        }
                         className="bg-white rounded-2xl border border-slate-200 p-3.5 flex items-center gap-3 cursor-pointer hover:border-blue-400 transition"
                       >
                         <div className="w-14 h-20 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center text-[10px] font-bold text-slate-400">
@@ -767,47 +815,55 @@ export default function TCGVaultApp() {
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                 {!searchLoading &&
-                  searchResults.map((c) => (
-                    <div
-                      key={c.id}
-                      onClick={() => {
-                        setDetailCard(c);
-                        setDetailOrigin("search");
-                        setDetailGrade("RAW");
-                        setDetailSource("ALL");
-                        setPage("detail");
-                      }}
-                      className="bg-white rounded-2xl border border-slate-200 p-3.5 flex items-center gap-3 cursor-pointer hover:border-blue-400 hover:shadow-sm transition"
-                    >
-                      <div className="w-14 h-20 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center text-[10px] font-bold text-slate-400">
-                        {c.imageUrl ? <img src={c.imageUrl} alt={c.name} className="w-full h-full object-cover" /> : c.tcg}
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${c.lang === "JP" ? "bg-rose-100 text-rose-700" : "bg-blue-50 text-blue-700"}`}>
-                            {c.lang || "EN"}
-                          </span>
-                          <h3 className="text-xs font-bold truncate">{c.name} {c.number ? `#${c.number}` : ""}</h3>
+                  searchResults.map((c) => {
+                    const imgSrc = c.imageUrl || c.image_url || "";
+                    const langTag = c.lang || c.language || "EN";
+                    const setLabel = c.set || c.set_name || "-";
+                    const numLabel = c.number || c.card_number || "";
+                    const tcgLabel = c.tcg || "Pokémon";
+                    const rawIdr = c.rawPrice || 0;
+                    return (
+                      <div
+                        key={c.id}
+                        onClick={() => openDetail(c, "search", "RAW")}
+                        className="bg-white rounded-2xl border border-slate-200 p-3.5 flex items-center gap-3 cursor-pointer hover:border-blue-400 hover:shadow-sm transition"
+                      >
+                        <div className="w-14 h-20 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center text-[10px] font-bold text-slate-400">
+                          {imgSrc ? <img src={imgSrc} alt={c.name} loading="lazy" className="w-full h-full object-cover" /> : tcgLabel}
                         </div>
-                        <p className="text-[11px] text-slate-500 truncate mt-0.5">{c.tcg} · {c.set}</p>
-                        <div className="mt-1.5 text-[11px] flex gap-2">
-                          <span>RAW <b>{formatIDR(c.rawPrice)}</b></span>
-                          <span className="text-blue-700">PSA 10 <b>{formatIDR(getPriceForGrade(c.rawPrice, "PSA 10"))}</b></span>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${langTag === "JP" ? "bg-rose-100 text-rose-700" : "bg-blue-50 text-blue-700"}`}>
+                              {langTag}
+                            </span>
+                            <h3 className="text-xs font-bold truncate">{c.name} {numLabel ? `#${numLabel}` : ""}</h3>
+                          </div>
+                          <p className="text-[11px] text-slate-500 truncate mt-0.5">{tcgLabel} · {setLabel}</p>
+                          <div className="mt-1.5 text-[11px] flex gap-2">
+                            {rawIdr > 0 ? (
+                              <>
+                                <span>RAW <b>{formatIDR(rawIdr)}</b></span>
+                                <span className="text-blue-700">PSA 10 <b>{formatIDR(getPriceForGrade(rawIdr, "PSA 10"))}</b></span>
+                              </>
+                            ) : (
+                              <span className="text-blue-600 font-semibold">Cek Median eBay →</span>
+                            )}
+                          </div>
                         </div>
+                        <ChevronRight className="w-4 h-4 text-slate-300 shrink-0" />
                       </div>
-                      <ChevronRight className="w-4 h-4 text-slate-300 shrink-0" />
-                    </div>
-                  ))}
+                    );
+                  })}
               </div>
             </div>
           </div>
         )}
 
-        {/* CARD DETAIL & MARKET (MEDIAN 3 LAST SOLD EBAY + GRAFIK + PSA 10..1 + MULTI-SOURCE) */}
+        {/* CARD DETAIL & MARKET */}
         {page === "detail" && detailCard && (
           <div>
             <div className="bg-white px-4 md:px-6 py-3 border-b border-slate-200 sticky top-0 md:top-16 z-20 flex items-center justify-between gap-2">
-              <button onClick={() => setPage(detailOrigin === "search" ? "search" : tab)} className="flex items-center gap-1 text-xs font-bold hover:text-blue-600">
+              <button onClick={closeDetail} className="flex items-center gap-1 text-xs font-bold hover:text-blue-600">
                 <ChevronLeft className="w-5 h-5" /> Back
               </button>
               <span className="text-xs sm:text-sm font-extrabold truncate">{detailCard.name}</span>
@@ -824,23 +880,38 @@ export default function TCGVaultApp() {
             </div>
 
             <div className="p-4 md:p-6 grid grid-cols-1 lg:grid-cols-12 gap-5">
-              {/* Kolom Kiri (Info Kartu + Grade Selector PSA 10..1) */}
+              {/* Kolom Kiri (Info Kartu + Zoom Foto + Grade Selector PSA 10..1) */}
               <div className="lg:col-span-5 space-y-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 flex gap-4 items-center">
-                  <div className="w-28 h-40 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center text-xs font-bold text-slate-400">
-                    {detailCard.imageUrl ? <img src={detailCard.imageUrl} alt={detailCard.name} className="w-full h-full object-cover" /> : "TCG"}
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const img = detailCard.imageUrl || detailCard.image_url;
+                      if (img) setZoomedImg(img);
+                    }}
+                    className="group relative w-28 h-40 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center text-xs font-bold text-slate-400 cursor-zoom-in"
+                    title="Klik untuk memperbesar foto kartu"
+                  >
+                    {(detailCard.imageUrl || detailCard.image_url) ? (
+                      <>
+                        <img src={detailCard.imageUrl || detailCard.image_url} alt={detailCard.name} className="w-full h-full object-cover transition group-hover:scale-105" />
+                        <span className="absolute bottom-1.5 right-1.5 bg-slate-900/75 text-white p-1 rounded-full">
+                          <ZoomIn className="w-3.5 h-3.5" />
+                        </span>
+                      </>
+                    ) : "TCG"}
+                  </button>
                   <div className="flex-1 min-w-0 space-y-1.5">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700">{detailCard.tcg}</span>
-                      {detailCard.lang && (
-                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${detailCard.lang === "JP" ? "bg-rose-100 text-rose-700" : "bg-slate-100 text-slate-700"}`}>
-                          {detailCard.lang}
-                        </span>
-                      )}
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700">{detailCard.tcg || "Pokémon"}</span>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${isDetailJP ? "bg-rose-100 text-rose-700" : "bg-slate-100 text-slate-700"}`}>
+                        {isDetailJP ? "JP" : "EN"}
+                      </span>
                     </div>
                     <h2 className="text-base font-extrabold leading-snug">{detailCard.name}</h2>
-                    <p className="text-xs text-slate-500">{detailCard.set} {detailCard.number ? `· #${detailCard.number}` : ""}</p>
+                    <p className="text-xs text-slate-500">
+                      {detailCard.set || detailCard.set_name || "-"} {(detailCard.number || detailCard.card_number) ? `· #${detailCard.number || detailCard.card_number}` : ""}
+                    </p>
                     {detailOrigin === "search" && (
                       <button
                         onClick={() => openAddModal(null, detailCard, detailGrade, true)}
@@ -854,11 +925,11 @@ export default function TCGVaultApp() {
 
                 {/* Pilihan Grade Lengkap: RAW, PSA 10 .. PSA 1 */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
-                  <p className="text-[11px] font-bold uppercase text-slate-500">Pilih Kondisi / Grade (RAW & PSA 10 → PSA 1)</p>
+                  <p className="text-[11px] font-bold uppercase text-slate-500">Pilih Kondisi / Grade (RAW vs Slab PSA 10 → PSA 1)</p>
                   <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
                     {DETAIL_GRADES.map((g) => {
                       const rawBase = detailCard.rawPrice || detailCard.targetPrice || 250000;
-                      const estPrice = detailGrade === g.id && marketData?.marketPriceIdr ? marketData.marketPriceIdr : getPriceForGrade(rawBase, g.id);
+                      const estPrice = detailGrade === g.id && marketData?.marketPriceIdr ? activeMarketPrice : getPriceForGrade(rawBase, g.id);
                       return (
                         <button
                           key={g.id}
@@ -874,14 +945,16 @@ export default function TCGVaultApp() {
                 </div>
               </div>
 
-              {/* Kolom Kanan (Median 3 Last Sold eBay + Grafik Tren + Filter eBay/SNKRDUNK/TCGplayer/Collectr) */}
+              {/* Kolom Kanan (Median Dinamis + Grafik 1M/3M/1Y + Filter Platform EN/JP + Last Sold Aktual) */}
               <div className="lg:col-span-7 space-y-4">
-                {/* Ringkasan Median 3 Last Sold eBay */}
+                {/* Ringkasan Median Dinamis */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <span className="text-[10px] font-bold uppercase tracking-wider text-blue-600 bg-blue-50 px-2 py-0.5 rounded">
-                        Median 3 Last Sold eBay ({detailGrade})
+                        {detailSource === "COLLECTR"
+                          ? `Market Index Collectr (${detailGrade})`
+                          : `Median 3 Last Sold ${detailSource === "SNKRDUNK" && isDetailJP ? "SNKRDUNK" : "eBay"} (${detailGrade})`}
                       </span>
                       <div className="text-2xl font-black text-slate-900 mt-1">
                         {marketLoading ? "Menghitung..." : formatIDR(activeMarketPrice)}
@@ -892,9 +965,9 @@ export default function TCGVaultApp() {
                     </span>
                   </div>
 
-                  {marketData?.ebayTop3 && (
+                  {detailSource !== "COLLECTR" && activeTop3.length > 0 && (
                     <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100">
-                      {marketData.ebayTop3.map((eItem: any, idx: number) => (
+                      {activeTop3.map((eItem: any, idx: number) => (
                         <a
                           key={idx}
                           href={eItem.url}
@@ -902,7 +975,9 @@ export default function TCGVaultApp() {
                           rel="noreferrer"
                           className="bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded-xl p-2 transition"
                         >
-                          <div className="text-[9px] font-bold text-slate-400">eBay Sold #{idx + 1}</div>
+                          <div className="text-[9px] font-bold text-slate-400">
+                            {eItem.source === "SNKRDUNK" ? "SNKRDUNK" : "eBay"} Sold #{idx + 1}
+                          </div>
                           <div className="text-xs font-extrabold text-slate-900 mt-0.5">{formatShortIDR(eItem.price)}</div>
                           <div className="text-[9px] text-slate-500">{eItem.date}</div>
                         </a>
@@ -911,11 +986,30 @@ export default function TCGVaultApp() {
                   )}
                 </div>
 
-                {/* Grafik Tren Harga (SVG Area Chart) */}
+                {/* Grafik Tren Harga (Pilihan: Bulan Ini / 3 Bulan / 1 Tahun) */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-4">
-                  <div className="flex justify-between items-center mb-3">
-                    <span className="text-xs font-extrabold text-slate-900">Grafik Tren Harga ({detailGrade})</span>
-                    <span className="text-xs font-extrabold text-amber-600">{formatIDR(activeMarketPrice)}</span>
+                  <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
+                    <div>
+                      <span className="text-xs font-extrabold text-slate-900">Grafik Tren Harga ({detailGrade})</span>
+                      <span className="ml-2 text-xs font-extrabold text-amber-600">{formatIDR(activeMarketPrice)}</span>
+                    </div>
+                    <div className="flex gap-1 bg-slate-100 p-1 rounded-lg">
+                      {(
+                        [
+                          { id: "1M", label: "Bulan Ini" },
+                          { id: "3M", label: "3 Bulan" },
+                          { id: "1Y", label: "1 Tahun" },
+                        ] as const
+                      ).map((r) => (
+                        <button
+                          key={r.id}
+                          onClick={() => setChartRange(r.id)}
+                          className={`px-2.5 py-1 rounded-md text-[10px] font-bold transition ${chartRange === r.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-800"}`}
+                        >
+                          {r.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   <svg viewBox="0 0 300 110" className="w-full h-40 overflow-visible">
                     <defs>
@@ -934,15 +1028,15 @@ export default function TCGVaultApp() {
                     ))}
                   </svg>
                   <div className="flex justify-between text-[10px] font-semibold text-slate-400 px-2 mt-1">
-                    {chartPts.map((p: any) => <span key={p.month}>{p.month}</span>)}
+                    {chartPts.map((p: any, idx: number) => <span key={idx}>{p.month}</span>)}
                   </div>
                 </div>
 
-                {/* Filter Sumber: eBay, SNKRDUNK, TCGplayer, Collectr + Sort */}
+                {/* Filter Sumber: EN (Semua, eBay, Collectr) | JP (Semua, eBay, SNKRDUNK, Collectr) */}
                 <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
-                      {SOURCES.map((s) => (
+                      {detailSourcesList.map((s) => (
                         <button
                           key={s.id}
                           onClick={() => setDetailSource(s.id)}
@@ -965,30 +1059,45 @@ export default function TCGVaultApp() {
 
                   <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden divide-y divide-slate-100">
                     <div className="px-4 py-3 bg-slate-50 flex justify-between items-center text-xs font-bold">
-                      <span>Last Sold ({detailGrade})</span>
+                      <span>Last Sold Aktual ({detailGrade})</span>
                       <span className="text-[11px] text-slate-400">{filteredMarketHistory.length} transaksi</span>
                     </div>
-                    {filteredMarketHistory.map((h: any, idx: number) => (
-                      <a
-                        key={idx}
-                        href={h.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50 transition"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 mb-0.5">
-                            <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${getSourceBadge(h.source)}`}>{h.source}</span>
-                            <span className="text-[10px] text-slate-400">{h.date} · {h.time}</span>
+                    {detailSource === "COLLECTR" ? (
+                      <div className="p-6 text-center space-y-1">
+                        <p className="text-xs font-bold text-slate-900">
+                          Collectr Market Index: {formatIDR(marketData?.collectrMarketIdr || activeMarketPrice)}
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          Collectr hanya menyediakan harga market agregat (bukan daftar transaksi last sold).
+                        </p>
+                      </div>
+                    ) : filteredMarketHistory.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        Belum ada data transaksi sold untuk filter ini.
+                      </div>
+                    ) : (
+                      filteredMarketHistory.map((h: any, idx: number) => (
+                        <a
+                          key={idx}
+                          href={h.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50 transition"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 mb-0.5">
+                              <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${getSourceBadge(h.source)}`}>{h.source}</span>
+                              <span className="text-[10px] text-slate-400">{h.date} · {h.time}</span>
+                            </div>
+                            <p className="text-xs font-medium text-blue-600 truncate flex items-center gap-1">
+                              <span className="truncate">{h.title}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </p>
                           </div>
-                          <p className="text-xs font-medium text-blue-600 truncate flex items-center gap-1">
-                            <span className="truncate">{h.title}</span>
-                            <ExternalLink className="w-3 h-3 shrink-0" />
-                          </p>
-                        </div>
-                        <span className="text-xs font-extrabold text-slate-900 whitespace-nowrap">{formatIDR(h.price)}</span>
-                      </a>
-                    ))}
+                          <span className="text-xs font-extrabold text-slate-900 whitespace-nowrap">{formatIDR(h.price)}</span>
+                        </a>
+                      ))
+                    )}
                   </div>
                 </div>
               </div>
@@ -1065,12 +1174,13 @@ export default function TCGVaultApp() {
                   {filteredCol.map((c) => (
                     <div key={c.id} className="bg-white rounded-2xl border border-slate-200 p-3.5 flex items-center gap-3">
                       <div
-                        onClick={() => {
-                          setDetailCard(c);
-                          setDetailOrigin("collection");
-                          setDetailGrade(DETAIL_GRADES.some((g) => g.id === c.condition) ? c.condition : "RAW");
-                          setPage("detail");
-                        }}
+                        onClick={() =>
+                          openDetail(
+                            c,
+                            "collection",
+                            DETAIL_GRADES.some((g) => g.id === c.condition) ? c.condition : "RAW"
+                          )
+                        }
                         className="w-14 h-20 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center text-[10px] font-bold text-slate-400 cursor-pointer"
                       >
                         {c.imageUrl ? <img src={c.imageUrl} alt={c.name} className="w-full h-full object-cover" /> : c.cardType}
@@ -1290,6 +1400,28 @@ export default function TCGVaultApp() {
             <span className="text-[10px]">Keuangan</span>
           </button>
         </nav>
+      )}
+
+      {/* FULLSCREEN IMAGE ZOOM LIGHTBOX */}
+      {zoomedImg && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4 cursor-zoom-out"
+          onClick={() => setZoomedImg(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setZoomedImg(null)}
+            className="absolute top-4 right-4 bg-white/15 hover:bg-white/25 text-white rounded-full px-3.5 py-1.5 text-xs font-bold flex items-center gap-1"
+          >
+            <X className="w-4 h-4" /> Tutup
+          </button>
+          <img
+            src={zoomedImg}
+            alt="Zoomed Card"
+            className="max-h-[88vh] max-w-[92vw] rounded-2xl object-contain shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
       )}
 
       {/* MODAL TAMBAH / EDIT (DENGAN UPLOAD FOTO & URL FOTO) */}

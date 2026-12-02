@@ -3,16 +3,24 @@ import { createClient } from "@supabase/supabase-js";
 
 export const dynamic = "force-dynamic";
 
+const USD_TO_IDR = 16200;
+
 export interface CatalogCard {
   id: string;
   name: string;
   game: "pokemon" | "onepiece" | "yugioh";
+  tcg: "Pokémon" | "One Piece" | "Yu-Gi-Oh!";
   language: "EN" | "JP";
+  lang: "EN" | "JP";
   set_name: string;
+  set: string;
   card_number: string;
+  number: string;
   rarity?: string;
   image_url: string;
+  imageUrl: string;
   market_price_usd: number;
+  rawPrice: number;
   source?: string;
 }
 
@@ -29,13 +37,66 @@ function normalizeText(str: string): string {
   return (str || "").toLowerCase().trim();
 }
 
+function normalizeGameParam(raw: string): "all" | "pokemon" | "onepiece" | "yugioh" {
+  const g = normalizeText(raw).replace(/[^a-z]/g, "");
+  if (g.includes("onepiece")) return "onepiece";
+  if (g.includes("yugioh")) return "yugioh";
+  if (g.includes("pokemon")) return "pokemon";
+  return "all";
+}
+
+function gameToTcgLabel(game: "pokemon" | "onepiece" | "yugioh"): "Pokémon" | "One Piece" | "Yu-Gi-Oh!" {
+  if (game === "onepiece") return "One Piece";
+  if (game === "yugioh") return "Yu-Gi-Oh!";
+  return "Pokémon";
+}
+
 function looksLikeJapanese(str: string): boolean {
   return /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(str);
 }
 
+function makeCard(params: {
+  id: string;
+  name: string;
+  game: "pokemon" | "onepiece" | "yugioh";
+  language: "EN" | "JP";
+  set_name: string;
+  card_number: string;
+  rarity?: string;
+  image_url: string;
+  market_price_usd: number;
+  raw_price_idr?: number;
+  source?: string;
+}): CatalogCard {
+  const usd = Number((params.market_price_usd || 0).toFixed(2));
+  const idr =
+    params.raw_price_idr && params.raw_price_idr > 0
+      ? Math.round(params.raw_price_idr)
+      : Math.round(usd * USD_TO_IDR);
+
+  return {
+    id: params.id,
+    name: params.name,
+    game: params.game,
+    tcg: gameToTcgLabel(params.game),
+    language: params.language,
+    lang: params.language,
+    set_name: params.set_name || "Unknown Set",
+    set: params.set_name || "Unknown Set",
+    card_number: params.card_number || "",
+    number: params.card_number || "",
+    rarity: params.rarity || "",
+    image_url: params.image_url || "",
+    imageUrl: params.image_url || "",
+    market_price_usd: usd,
+    rawPrice: idr,
+    source: params.source,
+  };
+}
+
 function matchesAllTokens(card: CatalogCard, tokens: string[]): boolean {
   const haystack = normalizeText(
-    `${card.name} ${card.set_name} ${card.card_number} ${card.game} ${card.language}`
+    `${card.name} ${card.set_name} ${card.card_number} ${card.game} ${card.tcg} ${card.language}`
   );
   const compactNumber = normalizeText(card.card_number).replace(/[^a-z0-9]/g, "");
   return tokens.every((t) => {
@@ -66,7 +127,6 @@ async function searchSupabase(
       query = query.ilike("game", `%${game}%`);
     }
 
-    // Apply first token at DB level across name, set_name, card_number
     const primary = tokens[0].replace(/[%_,()]/g, "");
     if (primary) {
       query = query.or(
@@ -78,7 +138,7 @@ async function searchSupabase(
     if (error || !data) return [];
 
     const mapped: CatalogCard[] = data.map((row: Record<string, unknown>) => {
-      const rawGame = normalizeText(String(row.game || "pokemon"));
+      const rawGame = normalizeText(String(row.game || row.tcg || "pokemon"));
       const normalizedGame: "pokemon" | "onepiece" | "yugioh" =
         rawGame.includes("one")
           ? "onepiece"
@@ -87,8 +147,8 @@ async function searchSupabase(
           : "pokemon";
 
       const rawName = String(row.name || "");
-      const rawSet = String(row.set_name || "");
-      const rawLang = String(row.language || "").toUpperCase();
+      const rawSet = String(row.set_name || row.set || "");
+      const rawLang = String(row.language || row.lang || "").toUpperCase();
       const detectedLang: "EN" | "JP" =
         rawLang === "JP" ||
         rawLang === "JA" ||
@@ -99,23 +159,25 @@ async function searchSupabase(
           ? "JP"
           : "EN";
 
+      const priceIdr = Number(row.market_price_idr || row.raw_price || row.rawPrice || 0);
       const priceUsd =
         Number(row.market_price_usd) ||
-        (Number(row.market_price_idr) ? Number(row.market_price_idr) / 16200 : 0) ||
+        (priceIdr > 0 ? priceIdr / USD_TO_IDR : 0) ||
         0;
 
-      return {
+      return makeCard({
         id: String(row.id || `${normalizedGame}-${rawName}-${row.card_number}`),
         name: rawName,
         game: normalizedGame,
         language: detectedLang,
         set_name: rawSet || "Unknown Set",
-        card_number: String(row.card_number || ""),
+        card_number: String(row.card_number || row.number || ""),
         rarity: String(row.rarity || ""),
-        image_url: String(row.image_url || ""),
-        market_price_usd: Number(priceUsd.toFixed(2)),
+        image_url: String(row.image_url || row.imageUrl || ""),
+        market_price_usd: priceUsd,
+        raw_price_idr: priceIdr,
         source: "supabase",
-      };
+      });
     });
 
     return mapped.filter((c) => {
@@ -188,20 +250,22 @@ async function searchTCGdex(
         const setPrefix = String(item.id).split("-")[0] || "Pokémon";
         const imageBase = item.image ? `${item.image}/high.webp` : "";
 
-        results.push({
-          id: `tcgdex-${langCode}-${item.id}`,
-          name: String(item.name || "Unknown Card"),
-          game: "pokemon",
-          language: langCode === "ja" ? "JP" : "EN",
-          set_name:
-            langCode === "ja"
-              ? `${setPrefix.toUpperCase()} (JP)`
-              : setPrefix.toUpperCase(),
-          card_number: String(item.localId || ""),
-          image_url: imageBase,
-          market_price_usd: 0,
-          source: `tcgdex-${langCode}`,
-        });
+        results.push(
+          makeCard({
+            id: `tcgdex-${langCode}-${item.id}`,
+            name: String(item.name || "Unknown Card"),
+            game: "pokemon",
+            language: langCode === "ja" ? "JP" : "EN",
+            set_name:
+              langCode === "ja"
+                ? `${setPrefix.toUpperCase()} (JP)`
+                : setPrefix.toUpperCase(),
+            card_number: String(item.localId || ""),
+            image_url: imageBase,
+            market_price_usd: 0,
+            source: `tcgdex-${langCode}`,
+          })
+        );
       }
     }
 
@@ -265,18 +329,18 @@ async function searchPokemonTCGEn(q: string): Promise<CatalogCard[]> {
         0;
 
       const total = setObj.printedTotal ? `/${setObj.printedTotal}` : "";
-      return {
+      return makeCard({
         id: `ptcg-${String(c.id)}`,
         name: String(c.name || ""),
-        game: "pokemon" as const,
-        language: "EN" as const,
+        game: "pokemon",
+        language: "EN",
         set_name: String(setObj.name || "Pokémon"),
         card_number: `${String(c.number || "")}${total}`,
         rarity: String(c.rarity || ""),
         image_url: images.large || images.small || "",
-        market_price_usd: Number(Number(market || 0).toFixed(2)),
+        market_price_usd: Number(market || 0),
         source: "pokemontcg",
-      };
+      });
     });
   } catch {
     return [];
@@ -297,7 +361,7 @@ async function searchOnePiece(q: string): Promise<CatalogCard[]> {
     const matched: CatalogCard[] = [];
 
     for (const item of list) {
-      const card: CatalogCard = {
+      const card = makeCard({
         id: `op-${item.card_set_id || item.card_image_id || Math.random()}`,
         name: String(item.card_name || ""),
         game: "onepiece",
@@ -308,7 +372,7 @@ async function searchOnePiece(q: string): Promise<CatalogCard[]> {
         image_url: String(item.card_image || ""),
         market_price_usd: Number(item.market_price || 0),
         source: "optcgapi",
-      };
+      });
       if (matchesAllTokens(card, tokens)) {
         matched.push(card);
         if (matched.length >= 80) break;
@@ -348,18 +412,18 @@ async function searchYugioh(q: string): Promise<CatalogCard[]> {
         Number(firstPrice.ebay_price) ||
         0;
 
-      return {
+      return makeCard({
         id: `ygo-${String(c.id)}`,
         name: String(c.name || ""),
-        game: "yugioh" as const,
-        language: "EN" as const,
+        game: "yugioh",
+        language: "EN",
         set_name: firstSet.set_name || "Yu-Gi-Oh!",
         card_number: firstSet.set_code || String(c.id || ""),
         rarity: firstSet.set_rarity || "",
         image_url: firstImg.image_url || firstImg.image_url_small || "",
-        market_price_usd: Number(market.toFixed(2)),
+        market_price_usd: market,
         source: "ygoprodeck",
-      };
+      });
     });
   } catch {
     return [];
@@ -369,7 +433,7 @@ async function searchYugioh(q: string): Promise<CatalogCard[]> {
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const q = (searchParams.get("q") || "").trim();
-  const game = normalizeText(searchParams.get("game") || "all");
+  const game = normalizeGameParam(searchParams.get("game") || "all");
   const lang = normalizeText(searchParams.get("lang") || "all");
 
   if (!q) {
@@ -420,7 +484,6 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  // Prioritize cards with images & market prices, plus exact card number matches
   const qLower = normalizeText(q);
   combined.sort((a, b) => {
     const aExactNum = normalizeText(a.card_number).includes(qLower) ? 1 : 0;
@@ -431,7 +494,7 @@ export async function GET(req: NextRequest) {
     const bHasImg = b.image_url ? 1 : 0;
     if (aHasImg !== bHasImg) return bHasImg - aHasImg;
 
-    return (b.market_price_usd || 0) - (a.market_price_usd || 0);
+    return (b.rawPrice || 0) - (a.rawPrice || 0);
   });
 
   const sliced = combined.slice(0, 200);
