@@ -4,7 +4,8 @@ import React, { useEffect, useState, useRef, useCallback } from "react";
 import {
   Home, Box, Plus, ReceiptText, Wallet, Search, X, ChevronLeft,
   ChevronRight, TrendingUp, Layers, Package, Pencil, Trash2,
-  Download, Lock, ExternalLink, Loader2, Upload, Image as ImageIcon, ZoomIn, RefreshCw
+  Download, Lock, ExternalLink, Loader2, Upload, Image as ImageIcon, ZoomIn, RefreshCw,
+  BarChart3, AlertTriangle
 } from "lucide-react";
 
 const TODAY = new Date().toISOString().slice(0, 10);
@@ -96,6 +97,26 @@ function getSourceBadge(src: string) {
   return "bg-slate-100 text-slate-700";
 }
 
+function cleanOrphanedTransactions(nextCards: any[], nextSales: any[], nextTx: any[]) {
+  const activeCardIds = new Set(
+    nextCards
+      .filter((c) => c.status === "AVAILABLE" && Number(c.quantity || 0) > 0)
+      .map((c) => c.id)
+  );
+  const soldCardIds = new Set(nextSales.map((s) => s.cardId).filter(Boolean));
+  const activeSaleIds = new Set(nextSales.map((s) => s.id));
+
+  return nextTx.filter((t) => {
+    if (t.referenceType === "CARD_PURCHASE" && t.referenceId) {
+      return activeCardIds.has(t.referenceId) || soldCardIds.has(t.referenceId);
+    }
+    if (t.referenceType === "CARD_SALE" && t.referenceId) {
+      return activeSaleIds.has(t.referenceId);
+    }
+    return true;
+  });
+}
+
 export default function TCGVaultApp() {
   const [cards, setCards] = useState<any[]>([]);
   const [sales, setSales] = useState<any[]>([]);
@@ -127,10 +148,19 @@ export default function TCGVaultApp() {
   const [detailSource, setDetailSource] = useState("ALL");
   const [detailSort, setDetailSort] = useState("NEWEST");
   const [chartRange, setChartRange] = useState<"1M" | "3M" | "1Y">("3M");
+  const [hoveredChartIdx, setHoveredChartIdx] = useState<number | null>(null);
   const [marketData, setMarketData] = useState<any>(null);
   const [marketLoading, setMarketLoading] = useState(false);
   const [marketRefreshTick, setMarketRefreshTick] = useState(0);
   const [zoomedImg, setZoomedImg] = useState<string | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    type: "card" | "sale" | "tx";
+    id: string;
+    name: string;
+    detail?: string;
+  } | null>(null);
+  const [financeChartMode, setFinanceChartMode] = useState<"DAILY" | "MONTHLY">("DAILY");
+  const [hoveredFinIdx, setHoveredFinIdx] = useState<number | null>(null);
 
   const savedScrollYRef = useRef<number>(0);
 
@@ -231,20 +261,26 @@ export default function TCGVaultApp() {
             lTx = JSON.parse(localStorage.getItem("tcgvault_v31_tx") || "[]");
             lBatches = JSON.parse(localStorage.getItem("tcgvault_v31_batches") || "[]");
           } catch {}
+          lTx = cleanOrphanedTransactions(lCards, lSales, lTx);
           const localHasData =
             lCards.length > 0 || lSales.length > 0 || lTx.length > 0 || lBatches.length > 0;
 
           if (remoteHasData) {
-            skipNextPushRef.current = true;
+            const cleanedRTx = cleanOrphanedTransactions(rCards, rSales, rTx);
+            const hadOrphans = cleanedRTx.length !== rTx.length;
+            skipNextPushRef.current = !hadOrphans;
             lastRemoteUpdatedRef.current = String(remote.updated_at || "");
             setCards(rCards);
             setSales(rSales);
-            setTransactions(rTx);
+            setTransactions(cleanedRTx);
             setBatches(rBatches);
             localStorage.setItem("tcgvault_v31_cards", JSON.stringify(rCards));
             localStorage.setItem("tcgvault_v31_sales", JSON.stringify(rSales));
-            localStorage.setItem("tcgvault_v31_tx", JSON.stringify(rTx));
+            localStorage.setItem("tcgvault_v31_tx", JSON.stringify(cleanedRTx));
             localStorage.setItem("tcgvault_v31_batches", JSON.stringify(rBatches));
+            if (hadOrphans) {
+              await pushVaultToCloud(rCards, rSales, cleanedRTx, rBatches);
+            }
           } else if (localHasData) {
             // Migrasi otomatis data lama di laptop ke Supabase
             await pushVaultToCloud(lCards, lSales, lTx, lBatches);
@@ -276,9 +312,16 @@ export default function TCGVaultApp() {
 
   useEffect(() => {
     try {
-      setCards(JSON.parse(localStorage.getItem("tcgvault_v31_cards") || "[]"));
-      setSales(JSON.parse(localStorage.getItem("tcgvault_v31_sales") || "[]"));
-      setTransactions(JSON.parse(localStorage.getItem("tcgvault_v31_tx") || "[]"));
+      const initCards = JSON.parse(localStorage.getItem("tcgvault_v31_cards") || "[]");
+      const initSales = JSON.parse(localStorage.getItem("tcgvault_v31_sales") || "[]");
+      const initTx = cleanOrphanedTransactions(
+        initCards,
+        initSales,
+        JSON.parse(localStorage.getItem("tcgvault_v31_tx") || "[]")
+      );
+      setCards(initCards);
+      setSales(initSales);
+      setTransactions(initTx);
       setBatches(JSON.parse(localStorage.getItem("tcgvault_v31_batches") || "[]"));
     } catch {}
     setHydrated(true);
@@ -420,6 +463,7 @@ export default function TCGVaultApp() {
     setDetailGrade(initialGrade);
     setDetailSource("ALL");
     setChartRange("3M");
+    setHoveredChartIdx(null);
     setMarketData(null);
     setMarketRefreshTick(0);
     setPage("detail");
@@ -569,7 +613,12 @@ export default function TCGVaultApp() {
   function handleDeleteCard(cardId: string) {
     const target = cards.find((c) => c.id === cardId);
     const nextCards = cards.filter((c) => c.id !== cardId);
-    const nextTx = transactions.filter((t) => !(t.referenceId === cardId && t.referenceType === "CARD_PURCHASE"));
+    const rawNextTx = transactions.filter(
+      (t) =>
+        !(t.referenceId === cardId && t.referenceType === "CARD_PURCHASE") &&
+        t.id !== "tx_" + cardId
+    );
+    const nextTx = cleanOrphanedTransactions(nextCards, sales, rawNextTx);
     recalcBatchAndAvg(nextCards, sales, nextTx, batches, target?.batchId || undefined);
     notify("Item & catatan modalnya dihapus.");
   }
@@ -603,9 +652,43 @@ export default function TCGVaultApp() {
   }
 
   function handleDeleteSale(saleId: string) {
-    setSales(sales.filter((s) => s.id !== saleId));
-    setTransactions(transactions.filter((t) => !(t.referenceId === saleId && t.referenceType === "CARD_SALE")));
-    notify("Data Sold dihapus permanen.");
+    const targetSale = sales.find((s) => s.id === saleId);
+    const nextSales = sales.filter((s) => s.id !== saleId);
+    let nextCards = [...cards];
+    let nextTx = transactions.filter(
+      (t) => !(t.referenceId === saleId && t.referenceType === "CARD_SALE") && t.id !== "tx_" + saleId
+    );
+
+    if (targetSale?.cardId) {
+      const parentCard = nextCards.find((c) => c.id === targetSale.cardId);
+      const otherSalesForCard = nextSales.filter((s) => s.cardId === targetSale.cardId);
+      if (parentCard && Number(parentCard.quantity || 0) <= 0 && otherSalesForCard.length === 0) {
+        nextCards = nextCards.filter((c) => c.id !== targetSale.cardId);
+        nextTx = nextTx.filter(
+          (t) =>
+            !(t.referenceId === targetSale.cardId && t.referenceType === "CARD_PURCHASE") &&
+            t.id !== "tx_" + targetSale.cardId
+        );
+      } else if (parentCard && Number(parentCard.quantity || 0) > 0) {
+        const remainingUnits =
+          Number(parentCard.quantity || 0) +
+          otherSalesForCard.reduce((sum, s) => sum + Number(s.quantity || 1), 0);
+        nextTx = nextTx.map((t) =>
+          t.referenceId === targetSale.cardId && t.referenceType === "CARD_PURCHASE"
+            ? { ...t, amount: Number(parentCard.baseBuyPrice || 0) * remainingUnits }
+            : t
+        );
+      }
+    }
+
+    nextTx = cleanOrphanedTransactions(nextCards, nextSales, nextTx);
+    recalcBatchAndAvg(nextCards, nextSales, nextTx, batches, targetSale?.batchId || undefined);
+    notify("Data Sold & catatan modal terkait dihapus.");
+  }
+
+  function handleDeleteTransaction(txId: string) {
+    setTransactions(transactions.filter((t) => t.id !== txId));
+    notify("Catatan transaksi dihapus.");
   }
 
   function handleSaveBatch(e: React.FormEvent) {
@@ -744,13 +827,6 @@ export default function TCGVaultApp() {
                 </button>
               );
             })}
-            <button
-              onClick={() => setPage("search")}
-              className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition ${page === "search" ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"}`}
-            >
-              <Search className="w-4 h-4" />
-              <span>Cari Kartu</span>
-            </button>
             <button
               onClick={() => openAddModal(null, null, "RAW", false)}
               className="ml-2 flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-sm transition"
@@ -1167,12 +1243,16 @@ export default function TCGVaultApp() {
                   )}
                 </div>
 
-                {/* Grafik Tren Harga (1M / 3M / 1Y) */}
+                {/* Grafik Tren Harga Interaktif (1M / 3M / 1Y) */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-4">
                   <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
                     <div>
                       <span className="text-xs font-extrabold text-slate-900">Grafik Tren Harga ({detailGrade})</span>
-                      <span className="ml-2 text-xs font-extrabold text-amber-600">{formatIDR(activeMarketPrice)}</span>
+                      <span className="ml-2 text-xs font-extrabold text-amber-600">
+                        {hoveredChartIdx !== null && svgPoints[hoveredChartIdx]
+                          ? `${formatIDR(svgPoints[hoveredChartIdx].price)} (${svgPoints[hoveredChartIdx].month})`
+                          : formatIDR(activeMarketPrice)}
+                      </span>
                     </div>
                     <div className="flex gap-1 bg-slate-100 p-1 rounded-lg">
                       {(
@@ -1184,7 +1264,10 @@ export default function TCGVaultApp() {
                       ).map((r) => (
                         <button
                           key={r.id}
-                          onClick={() => setChartRange(r.id)}
+                          onClick={() => {
+                            setChartRange(r.id);
+                            setHoveredChartIdx(null);
+                          }}
                           className={`px-2.5 py-1 rounded-md text-[10px] font-bold transition ${chartRange === r.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-800"}`}
                         >
                           {r.label}
@@ -1192,24 +1275,80 @@ export default function TCGVaultApp() {
                       ))}
                     </div>
                   </div>
-                  <svg viewBox="0 0 300 110" className="w-full h-40 overflow-visible">
-                    <defs>
-                      <linearGradient id="goldFillV3" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#eab308" stopOpacity="0.35" />
-                        <stop offset="100%" stopColor="#eab308" stopOpacity="0" />
-                      </linearGradient>
-                    </defs>
-                    <line x1="10" y1="25" x2="290" y2="25" stroke="#f1f5f9" strokeWidth="1" />
-                    <line x1="10" y1="60" x2="290" y2="60" stroke="#f1f5f9" strokeWidth="1" />
-                    <line x1="10" y1="95" x2="290" y2="95" stroke="#e2e8f0" strokeWidth="1" />
-                    <polygon points={`14,98 ${polylineStr} 286,98`} fill="url(#goldFillV3)" />
-                    <polyline fill="none" stroke="#eab308" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" points={polylineStr} />
-                    {svgPoints.map((pt: any, i: number) => (
-                      <circle key={i} cx={pt.x} cy={pt.y} r="3.5" fill="#eab308" stroke="#ffffff" strokeWidth="1.5" />
-                    ))}
-                  </svg>
+                  <div className="relative select-none" onMouseLeave={() => setHoveredChartIdx(null)}>
+                    {hoveredChartIdx !== null && svgPoints[hoveredChartIdx] && (() => {
+                      const activePt = svgPoints[hoveredChartIdx];
+                      const pctLeft = Math.min(84, Math.max(16, (activePt.x / 300) * 100));
+                      return (
+                        <div
+                          style={{ left: `${pctLeft}%` }}
+                          className="pointer-events-none absolute -top-2 z-10 -translate-x-1/2 rounded-xl bg-slate-900 px-2.5 py-1.5 text-center text-white shadow-lg"
+                        >
+                          <div className="text-[9px] font-semibold text-slate-300">{activePt.month}</div>
+                          <div className="text-[11px] font-extrabold text-amber-400 whitespace-nowrap">
+                            {formatIDR(activePt.price)}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                    <svg viewBox="0 0 300 110" className="w-full h-40 overflow-visible">
+                      <defs>
+                        <linearGradient id="goldFillV3" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor="#eab308" stopOpacity="0.35" />
+                          <stop offset="100%" stopColor="#eab308" stopOpacity="0" />
+                        </linearGradient>
+                      </defs>
+                      <line x1="10" y1="25" x2="290" y2="25" stroke="#f1f5f9" strokeWidth="1" />
+                      <line x1="10" y1="60" x2="290" y2="60" stroke="#f1f5f9" strokeWidth="1" />
+                      <line x1="10" y1="95" x2="290" y2="95" stroke="#e2e8f0" strokeWidth="1" />
+                      <polygon points={`14,98 ${polylineStr} 286,98`} fill="url(#goldFillV3)" />
+                      <polyline fill="none" stroke="#eab308" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" points={polylineStr} />
+                      {hoveredChartIdx !== null && svgPoints[hoveredChartIdx] && (
+                        <line
+                          x1={svgPoints[hoveredChartIdx].x}
+                          y1="12"
+                          x2={svgPoints[hoveredChartIdx].x}
+                          y2="96"
+                          stroke="#94a3b8"
+                          strokeWidth="1"
+                          strokeDasharray="3 3"
+                        />
+                      )}
+                      {svgPoints.map((pt: any, i: number) => {
+                        const isActive = hoveredChartIdx === i;
+                        return (
+                          <g
+                            key={i}
+                            className="cursor-pointer"
+                            onMouseEnter={() => setHoveredChartIdx(i)}
+                            onClick={() => setHoveredChartIdx(i)}
+                            onTouchStart={() => setHoveredChartIdx(i)}
+                          >
+                            <circle cx={pt.x} cy={pt.y} r="13" fill="transparent" />
+                            <circle
+                              cx={pt.x}
+                              cy={pt.y}
+                              r={isActive ? "5.5" : "3.5"}
+                              fill={isActive ? "#0f172a" : "#eab308"}
+                              stroke={isActive ? "#eab308" : "#ffffff"}
+                              strokeWidth={isActive ? "2.5" : "1.5"}
+                            />
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
                   <div className="flex justify-between text-[10px] font-semibold text-slate-400 px-2 mt-1">
-                    {chartPts.map((p: any, idx: number) => <span key={idx}>{p.month}</span>)}
+                    {chartPts.map((p: any, idx: number) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => setHoveredChartIdx(idx)}
+                        className={`transition ${hoveredChartIdx === idx ? "text-slate-900 font-extrabold" : "hover:text-slate-600"}`}
+                      >
+                        {p.month}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -1422,7 +1561,17 @@ export default function TCGVaultApp() {
                           <button onClick={() => openAddModal(c.id)} className="flex-1 bg-blue-50 text-blue-600 p-1.5 rounded-lg">
                             <Pencil className="w-3.5 h-3.5 mx-auto" />
                           </button>
-                          <button onClick={() => handleDeleteCard(c.id)} className="flex-1 bg-rose-50 text-rose-600 p-1.5 rounded-lg">
+                          <button
+                            onClick={() =>
+                              setDeleteConfirm({
+                                type: "card",
+                                id: c.id,
+                                name: c.name,
+                                detail: `${c.condition} · ${c.tcg} (x${c.quantity}) — Modal ${formatIDR(c.buyPrice * c.quantity)}`,
+                              })
+                            }
+                            className="flex-1 bg-rose-50 hover:bg-rose-100 text-rose-600 p-1.5 rounded-lg transition"
+                          >
                             <Trash2 className="w-3.5 h-3.5 mx-auto" />
                           </button>
                         </div>
@@ -1485,7 +1634,17 @@ export default function TCGVaultApp() {
                             Profit: <b className={p >= 0 ? "text-emerald-600" : "text-rose-600"}>{formatIDR(p)}</b>
                           </p>
                         </div>
-                        <button onClick={() => handleDeleteSale(s.id)} className="bg-rose-50 text-rose-600 p-2 rounded-lg">
+                        <button
+                          onClick={() =>
+                            setDeleteConfirm({
+                              type: "sale",
+                              id: s.id,
+                              name: `${s.cardName} (x${s.quantity})`,
+                              detail: `${s.condition} · Sold ${formatIDR(s.soldPrice * s.quantity)}`,
+                            })
+                          }
+                          className="bg-rose-50 hover:bg-rose-100 text-rose-600 p-2 rounded-lg transition"
+                        >
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
@@ -1559,6 +1718,177 @@ export default function TCGVaultApp() {
                 </div>
               </div>
 
+              {/* GRAFIK KEUANGAN (ARUS KAS & KOMPOSISI ASET) */}
+              {(() => {
+                const groupedMap = new Map<string, { label: string; sortKey: string; income: number; expense: number }>();
+                for (const t of transactions) {
+                  const dStr = String(t.date || TODAY);
+                  const key = financeChartMode === "MONTHLY" ? dStr.slice(0, 7) : dStr.slice(0, 10);
+                  const label =
+                    financeChartMode === "MONTHLY"
+                      ? new Date(`${key}-01`).toLocaleDateString("id-ID", { month: "short", year: "2-digit" })
+                      : new Date(key).toLocaleDateString("id-ID", { day: "numeric", month: "short" });
+                  const curr = groupedMap.get(key) || { label, sortKey: key, income: 0, expense: 0 };
+                  if (t.type === "INCOME") curr.income += Number(t.amount || 0);
+                  else curr.expense += Number(t.amount || 0);
+                  groupedMap.set(key, curr);
+                }
+                const finSeries = Array.from(groupedMap.values())
+                  .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+                  .slice(-8);
+                const maxFinVal = Math.max(
+                  ...finSeries.map((b) => Math.max(b.income, b.expense)),
+                  1
+                );
+                const activeFinBar =
+                  hoveredFinIdx !== null && finSeries[hoveredFinIdx]
+                    ? finSeries[hoveredFinIdx]
+                    : finSeries[finSeries.length - 1] || null;
+
+                const totalVolume = Math.max(1, totalInc + totalExp + totalModal);
+                const incPct = Math.round((totalInc / totalVolume) * 100);
+                const expPct = Math.round((totalExp / totalVolume) * 100);
+                const modalPct = Math.max(0, 100 - incPct - expPct);
+
+                return (
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                    <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <div className="w-7 h-7 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
+                            <BarChart3 className="w-4 h-4" />
+                          </div>
+                          <div>
+                            <h3 className="text-xs sm:text-sm font-extrabold text-slate-900">Grafik Arus Kas</h3>
+                            <p className="text-[10px] text-slate-500">Sentuh atau arahkan kursor ke batang untuk detail</p>
+                          </div>
+                        </div>
+                        <div className="flex gap-1 bg-slate-100 p-1 rounded-lg">
+                          {(
+                            [
+                              { id: "DAILY", label: "Harian" },
+                              { id: "MONTHLY", label: "Bulanan" },
+                            ] as const
+                          ).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => {
+                                setFinanceChartMode(m.id);
+                                setHoveredFinIdx(null);
+                              }}
+                              className={`px-2.5 py-1 rounded-md text-[10px] font-bold transition ${financeChartMode === m.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-500"}`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {finSeries.length === 0 ? (
+                        <div className="h-36 flex items-center justify-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl">
+                          Belum ada data transaksi untuk ditampilkan di grafik.
+                        </div>
+                      ) : (
+                        <>
+                          {activeFinBar && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2 text-[11px]">
+                              <span className="font-extrabold text-slate-800">Periode: {activeFinBar.label}</span>
+                              <div className="flex flex-wrap items-center gap-3">
+                                <span className="text-emerald-700 font-bold">Masuk: {formatIDR(activeFinBar.income)}</span>
+                                <span className="text-rose-700 font-bold">Keluar: {formatIDR(activeFinBar.expense)}</span>
+                                <span className={`font-extrabold ${activeFinBar.income - activeFinBar.expense >= 0 ? "text-blue-700" : "text-rose-700"}`}>
+                                  Net: {formatShortIDR(activeFinBar.income - activeFinBar.expense)}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="h-40 pt-3 px-2 flex items-end justify-around gap-2 border-b border-slate-100">
+                            {finSeries.map((bar, idx) => {
+                              const incH = bar.income > 0 ? Math.max(8, Math.round((bar.income / maxFinVal) * 100)) : 2;
+                              const expH = bar.expense > 0 ? Math.max(8, Math.round((bar.expense / maxFinVal) * 100)) : 2;
+                              const isSelected = hoveredFinIdx === idx;
+                              return (
+                                <button
+                                  key={bar.sortKey}
+                                  type="button"
+                                  onMouseEnter={() => setHoveredFinIdx(idx)}
+                                  onClick={() => setHoveredFinIdx(idx)}
+                                  className={`flex-1 h-full flex flex-col items-center justify-end gap-1.5 rounded-xl px-1 pt-2 transition ${isSelected ? "bg-slate-100/90" : "hover:bg-slate-50"}`}
+                                >
+                                  <div className="w-full flex-1 flex items-end justify-center gap-1">
+                                    <div
+                                      style={{ height: `${incH}%` }}
+                                      className="w-2.5 sm:w-3.5 rounded-t-md bg-emerald-500 transition-all"
+                                      title={`Pemasukan: ${formatIDR(bar.income)}`}
+                                    />
+                                    <div
+                                      style={{ height: `${expH}%` }}
+                                      className="w-2.5 sm:w-3.5 rounded-t-md bg-rose-500 transition-all"
+                                      title={`Pengeluaran: ${formatIDR(bar.expense)}`}
+                                    />
+                                  </div>
+                                  <span className={`text-[10px] truncate max-w-full ${isSelected ? "font-extrabold text-slate-900" : "font-semibold text-slate-400"}`}>
+                                    {bar.label}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex items-center justify-between text-[10px] text-slate-500 pt-0.5">
+                            <div className="flex items-center gap-3">
+                              <span className="flex items-center gap-1 font-semibold">
+                                <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block" /> Pemasukan
+                              </span>
+                              <span className="flex items-center gap-1 font-semibold">
+                                <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block" /> Pengeluaran
+                              </span>
+                            </div>
+                            <span>Maks: {formatShortIDR(maxFinVal)}</span>
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-4 flex flex-col justify-between space-y-3">
+                      <div>
+                        <h3 className="text-xs sm:text-sm font-extrabold text-slate-900">Proporsi Keuangan</h3>
+                        <p className="text-[10px] text-slate-500">Perbandingan kas masuk, keluar & modal stok</p>
+                      </div>
+
+                      <div className="w-full h-4 rounded-full bg-slate-100 overflow-hidden flex">
+                        {totalInc > 0 && <div style={{ width: `${incPct}%` }} className="bg-emerald-500 h-full" />}
+                        {totalExp > 0 && <div style={{ width: `${expPct}%` }} className="bg-rose-500 h-full" />}
+                        {totalModal > 0 && <div style={{ width: `${modalPct}%` }} className="bg-blue-600 h-full" />}
+                      </div>
+
+                      <div className="space-y-2 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="flex items-center gap-1.5 text-slate-600 font-medium">
+                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" /> Pemasukan
+                          </span>
+                          <span className="font-bold text-emerald-700">{formatShortIDR(totalInc)}</span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="flex items-center gap-1.5 text-slate-600 font-medium">
+                            <span className="w-2.5 h-2.5 rounded-full bg-rose-500" /> Pengeluaran
+                          </span>
+                          <span className="font-bold text-rose-700">{formatShortIDR(totalExp)}</span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="flex items-center gap-1.5 text-slate-600 font-medium">
+                            <span className="w-2.5 h-2.5 rounded-full bg-blue-600" /> Modal Stok Aktif
+                          </span>
+                          <span className="font-bold text-blue-700">{formatShortIDR(totalModal)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 overflow-hidden">
                 <div className="px-4 py-3 bg-slate-50 text-xs font-bold">Mutasi Transaksi ({transactions.length})</div>
                 {transactions.length === 0 ? (
@@ -1566,13 +1896,30 @@ export default function TCGVaultApp() {
                 ) : (
                   transactions.map((t) => (
                     <div key={t.id} className="px-4 py-3 flex items-center justify-between gap-2">
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <p className="text-xs sm:text-sm font-bold truncate">{t.category}</p>
                         <p className="text-[11px] text-slate-500 truncate">{t.date} · {t.desc}</p>
                       </div>
-                      <span className={`text-xs sm:text-sm font-bold ${t.type === "INCOME" ? "text-emerald-600" : "text-rose-600"}`}>
-                        {t.type === "INCOME" ? "+" : "-"}{formatShortIDR(t.amount)}
-                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className={`text-xs sm:text-sm font-bold ${t.type === "INCOME" ? "text-emerald-600" : "text-rose-600"}`}>
+                          {t.type === "INCOME" ? "+" : "-"}{formatShortIDR(t.amount)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDeleteConfirm({
+                              type: "tx",
+                              id: t.id,
+                              name: t.category,
+                              detail: `${t.date} · ${t.desc} (${formatIDR(t.amount)})`,
+                            })
+                          }
+                          title="Hapus catatan transaksi"
+                          className="p-1.5 rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   ))
                 )}
@@ -1846,6 +2193,56 @@ export default function TCGVaultApp() {
               <input required value={txDesc} onChange={(e) => setTxDesc(e.target.value)} placeholder="Keterangan" className="w-full border rounded-xl px-3 py-2" />
               <button type="submit" className="w-full bg-slate-900 text-white font-bold py-2.5 rounded-xl">Simpan</button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL KONFIRMASI HAPUS */}
+      {deleteConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setDeleteConfirm(null)}
+        >
+          <div
+            className="w-full max-w-sm bg-white rounded-3xl p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-extrabold text-slate-900">Yakin ingin menghapus barang ini?</h3>
+                <p className="text-xs font-bold text-slate-800 mt-1 truncate">{deleteConfirm.name}</p>
+                {deleteConfirm.detail && (
+                  <p className="text-[11px] text-slate-500 mt-0.5">{deleteConfirm.detail}</p>
+                )}
+                <p className="text-[11px] text-rose-600 mt-2">
+                  Tindakan ini permanen dan catatan modal/transaksi terkait juga akan dihapus.
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirm(null)}
+                className="w-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold py-2.5 rounded-xl transition"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (deleteConfirm.type === "card") handleDeleteCard(deleteConfirm.id);
+                  else if (deleteConfirm.type === "sale") handleDeleteSale(deleteConfirm.id);
+                  else handleDeleteTransaction(deleteConfirm.id);
+                  setDeleteConfirm(null);
+                }}
+                className="w-full bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold py-2.5 rounded-xl transition"
+              >
+                Ya, Hapus
+              </button>
+            </div>
           </div>
         </div>
       )}
