@@ -87,12 +87,10 @@ function cleanCardName(name: string, number: string): string {
 
   const cleanNum = cleanNumber(number);
   if (cleanNum) {
-    // Remove duplicate card number already embedded in card name (e.g. "Charizard - 025/185")
     const escaped = cleanNum.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     cleaned = cleaned.replace(new RegExp(`[\\s\\-#]*${escaped}`, "gi"), "");
   }
 
-  // Remove standalone hyphens so eBay doesn't treat them as NOT operators
   cleaned = cleaned.replace(/\s+-\s+/g, " ").replace(/\s+/g, " ").trim();
   return cleaned || "Pokemon Card";
 }
@@ -174,27 +172,30 @@ function parseSerpDate(
 
 function extractSerpPriceUsd(item: Record<string, unknown>): number {
   const priceObj = item.price as Record<string, unknown> | undefined;
-  if (!priceObj) return 0;
-
-  if (typeof priceObj.extracted === "number" && priceObj.extracted > 0) {
-    return priceObj.extracted;
+  if (priceObj) {
+    if (typeof priceObj.extracted === "number" && priceObj.extracted > 0) {
+      return priceObj.extracted;
+    }
+    const fromObj = priceObj.from as Record<string, unknown> | undefined;
+    if (
+      fromObj &&
+      typeof fromObj.extracted === "number" &&
+      fromObj.extracted > 0
+    ) {
+      return fromObj.extracted;
+    }
+    if (typeof priceObj.raw === "string") {
+      const m = priceObj.raw.match(/\$([0-9,]+(?:\.[0-9]{1,2})?)/);
+      if (m) return Number(m[1].replace(/,/g, ""));
+    }
   }
-  const fromObj = priceObj.from as Record<string, unknown> | undefined;
-  if (
-    fromObj &&
-    typeof fromObj.extracted === "number" &&
-    fromObj.extracted > 0
-  ) {
-    return fromObj.extracted;
-  }
-  if (typeof priceObj.raw === "string") {
-    const m = priceObj.raw.match(/\$([0-9,]+(?:\.[0-9]{1,2})?)/);
-    if (m) return Number(m[1].replace(/,/g, ""));
+  if (typeof item.extracted_price === "number" && item.extracted_price > 0) {
+    return item.extracted_price;
   }
   return 0;
 }
 
-// 1. SerpApi eBay Sold (uses official show_only=Sold + clean query)
+// 1. SerpApi eBay Sold (fixed: omit unsupported _sop=13 which caused HTTP 400)
 async function fetchSerpApiEbaySold(
   query: string,
   targetGrade: string,
@@ -203,31 +204,47 @@ async function fetchSerpApiEbaySold(
   const apiKey = process.env.SERPAPI_KEY;
   if (!apiKey) return { sales: [], rawCount: 0, error: "SERPAPI_KEY_MISSING" };
 
-  try {
+  const attemptFetch = async (extraParams: Record<string, string>) => {
     const params = new URLSearchParams({
       engine: "ebay",
       ebay_domain: "ebay.com",
       _nkw: query,
-      show_only: "Sold",
-      _sop: "13",
+      ...extraParams,
       api_key: apiKey,
     });
-
     const res = await fetch(
       `https://serpapi.com/search.json?${params.toString()}`,
       { signal: AbortSignal.timeout(9500) }
     );
-    if (!res.ok) {
-      return { sales: [], rawCount: 0, error: `HTTP_${res.status}` };
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+
+  try {
+    // Primary SerpApi eBay Sold parameter: show_only=Sold (default sort is Ended Recently)
+    let attempt = await attemptFetch({ show_only: "Sold" });
+
+    // Fallback if show_only=Sold returned HTTP 400
+    if (!attempt.ok && attempt.status === 400) {
+      attempt = await attemptFetch({ show_only: "Completed" });
     }
 
-    const json = await res.json();
-    if (json?.error) {
-      return { sales: [], rawCount: 0, error: String(json.error) };
+    if (!attempt.ok) {
+      const msg =
+        attempt.json?.error || `HTTP_${attempt.status}`;
+      return { sales: [], rawCount: 0, error: String(msg) };
     }
 
-    const list = Array.isArray(json?.organic_results)
-      ? json.organic_results
+    if (attempt.json?.error) {
+      return {
+        sales: [],
+        rawCount: 0,
+        error: String(attempt.json.error),
+      };
+    }
+
+    const list = Array.isArray(attempt.json?.organic_results)
+      ? attempt.json.organic_results
       : [];
     const sales: HistoryItem[] = [];
     const isRawTarget = !targetGrade || targetGrade.toUpperCase() === "RAW";
@@ -397,7 +414,7 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  const cacheKey = `v6|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  const cacheKey = `v7|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   // 1. Check Supabase 12h cache first
