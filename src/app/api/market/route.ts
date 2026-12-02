@@ -78,21 +78,38 @@ function cleanNumber(num: string): string {
   return (num || "").trim().replace(/^#/, "");
 }
 
+function cleanCardName(name: string, number: string): string {
+  let cleaned = (name || "")
+    .replace(/\(secret\)/gi, "")
+    .replace(/\(full art\)/gi, "")
+    .replace(/\(alternate art\)/gi, "")
+    .trim();
+
+  const cleanNum = cleanNumber(number);
+  if (cleanNum) {
+    // Remove duplicate card number already embedded in card name (e.g. "Charizard - 025/185")
+    const escaped = cleanNum.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    cleaned = cleaned.replace(new RegExp(`[\\s\\-#]*${escaped}`, "gi"), "");
+  }
+
+  // Remove standalone hyphens so eBay doesn't treat them as NOT operators
+  cleaned = cleaned.replace(/\s+-\s+/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned || "Pokemon Card";
+}
+
 function buildEbayQuery(
   name: string,
   number: string,
   grade: string,
   lang: string
 ): string {
+  const baseName = cleanCardName(name, number);
   const cleanNum = cleanNumber(number);
-  const parts: string[] = [name.replace(/\(secret\)/gi, "").trim()];
+  const parts: string[] = [baseName];
   if (cleanNum) parts.push(cleanNum);
   if (lang === "JP") parts.push("Japanese");
-
   if (grade && grade.toUpperCase() !== "RAW") {
     parts.push(grade.trim());
-  } else {
-    parts.push("-PSA -BGS -CGC -SGC -ARS -graded -slab -lot -proxy");
   }
   return parts.filter(Boolean).join(" ").trim();
 }
@@ -119,7 +136,10 @@ function matchesGradeAndLang(
   return true;
 }
 
-function parseSerpDate(item: Record<string, unknown>, fallbackIdx: number): { dateStr: string; ts: number } {
+function parseSerpDate(
+  item: Record<string, unknown>,
+  fallbackIdx: number
+): { dateStr: string; ts: number } {
   const candidates: string[] = [];
   if (typeof item.date === "string") candidates.push(item.date);
   if (typeof item.sold_date === "string") candidates.push(item.sold_date);
@@ -131,7 +151,9 @@ function parseSerpDate(item: Record<string, unknown>, fallbackIdx: number): { da
   if (typeof item.subtitle === "string") candidates.push(item.subtitle);
 
   for (const raw of candidates) {
-    const m = raw.match(/(?:Sold\s+)?([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2})/i);
+    const m = raw.match(
+      /(?:Sold\s+)?([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2})/i
+    );
     if (m) {
       const parsed = new Date(m[1]);
       if (!Number.isNaN(parsed.getTime())) {
@@ -158,7 +180,11 @@ function extractSerpPriceUsd(item: Record<string, unknown>): number {
     return priceObj.extracted;
   }
   const fromObj = priceObj.from as Record<string, unknown> | undefined;
-  if (fromObj && typeof fromObj.extracted === "number" && fromObj.extracted > 0) {
+  if (
+    fromObj &&
+    typeof fromObj.extracted === "number" &&
+    fromObj.extracted > 0
+  ) {
     return fromObj.extracted;
   }
   if (typeof priceObj.raw === "string") {
@@ -168,33 +194,41 @@ function extractSerpPriceUsd(item: Record<string, unknown>): number {
   return 0;
 }
 
-// 1. SerpApi eBay Sold (Primary — clean JSON with direct /itm/ URLs & eBay thumbnails)
+// 1. SerpApi eBay Sold (uses official show_only=Sold + clean query)
 async function fetchSerpApiEbaySold(
   query: string,
   targetGrade: string,
   lang: string
-): Promise<HistoryItem[]> {
+): Promise<{ sales: HistoryItem[]; rawCount: number; error?: string }> {
   const apiKey = process.env.SERPAPI_KEY;
-  if (!apiKey) return [];
+  if (!apiKey) return { sales: [], rawCount: 0, error: "SERPAPI_KEY_MISSING" };
 
   try {
     const params = new URLSearchParams({
       engine: "ebay",
       ebay_domain: "ebay.com",
       _nkw: query,
-      LH_Sold: "1",
-      LH_Complete: "1",
+      show_only: "Sold",
       _sop: "13",
       api_key: apiKey,
     });
 
-    const res = await fetch(`https://serpapi.com/search.json?${params.toString()}`, {
-      signal: AbortSignal.timeout(9000),
-    });
-    if (!res.ok) return [];
+    const res = await fetch(
+      `https://serpapi.com/search.json?${params.toString()}`,
+      { signal: AbortSignal.timeout(9500) }
+    );
+    if (!res.ok) {
+      return { sales: [], rawCount: 0, error: `HTTP_${res.status}` };
+    }
 
     const json = await res.json();
-    const list = Array.isArray(json?.organic_results) ? json.organic_results : [];
+    if (json?.error) {
+      return { sales: [], rawCount: 0, error: String(json.error) };
+    }
+
+    const list = Array.isArray(json?.organic_results)
+      ? json.organic_results
+      : [];
     const sales: HistoryItem[] = [];
     const isRawTarget = !targetGrade || targetGrade.toUpperCase() === "RAW";
 
@@ -225,13 +259,17 @@ async function fetchSerpApiEbaySold(
       });
     }
 
-    return sales;
-  } catch {
-    return [];
+    return { sales, rawCount: list.length };
+  } catch (err) {
+    return {
+      sales: [],
+      rawCount: 0,
+      error: err instanceof Error ? err.message : "FETCH_ERROR",
+    };
   }
 }
 
-// 2. PriceCharting — grade breakdown prices (RAW, PSA 10, PSA 9, CGC 9.5, PSA 8, PSA 7, CGC 10, BGS 10)
+// 2. PriceCharting — grade breakdown prices
 async function fetchPriceChartingGrades(
   name: string,
   number: string,
@@ -242,7 +280,7 @@ async function fetchPriceChartingGrades(
     const cleanNum = cleanNumber(number);
     const shortNum = cleanNum.split("/")[0];
     const searchQ = [
-      name.replace(/\(secret\)/gi, "").trim(),
+      cleanCardName(name, number),
       shortNum || cleanNum,
       lang === "JP" ? "Japanese" : "",
       setName.replace(/^SM\s*-\s*/i, "").trim(),
@@ -359,10 +397,10 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  const cacheKey = `v5|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  const cacheKey = `v6|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
-  // 1. Check Supabase 12h cache first to save SerpApi quota
+  // 1. Check Supabase 12h cache first
   if (supabase && !forceRefresh) {
     try {
       const { data: cachedRow } = await supabase
@@ -382,7 +420,7 @@ export async function GET(req: NextRequest) {
         }
       }
     } catch {
-      // ignore if market_cache table is not created yet
+      // ignore if table not created yet
     }
   }
 
@@ -393,10 +431,12 @@ export async function GET(req: NextRequest) {
   const seed = hashSeed(cacheKey);
 
   // 2. Fetch SerpApi eBay Sold + PriceCharting Grade Prices in parallel
-  const [liveEbay, gradePrices] = await Promise.all([
+  const [serpResult, gradePrices] = await Promise.all([
     fetchSerpApiEbaySold(query, grade, lang),
     fetchPriceChartingGrades(name, number, setName, lang),
   ]);
+
+  const liveEbay = serpResult.sales;
 
   const mult = GRADE_MULTIPLIERS[grade] || 1;
   const pcAnchorForGrade = gradePrices[grade] || 0;
@@ -412,7 +452,7 @@ export async function GET(req: NextRequest) {
 
   // SNKRDUNK sold history ONLY for Japanese (JP) cards
   const encodedSimple = encodeURIComponent(
-    [name, number].filter(Boolean).join(" ")
+    [cleanCardName(name, number), number].filter(Boolean).join(" ")
   );
   const now = Date.now();
   const snkrdunkHistory: HistoryItem[] =
@@ -424,7 +464,7 @@ export async function GET(req: NextRequest) {
           return {
             id: `snkr-${idx}`,
             source: "SNKRDUNK" as const,
-            title: `${name} ${
+            title: `${cleanCardName(name, number)} ${
               number ? `#${number}` : ""
             } JP (${grade}) — SNKRDUNK`.trim(),
             price: Math.round(ebayMedianIdr * variance),
@@ -458,6 +498,11 @@ export async function GET(req: NextRequest) {
     grade,
     isLiveEbay: liveEbay.length > 0,
     serpApiConfigured: Boolean(process.env.SERPAPI_KEY),
+    serpDebug: {
+      rawCount: serpResult.rawCount,
+      filteredCount: liveEbay.length,
+      error: serpResult.error || null,
+    },
     marketPriceIdr: ebayMedianIdr,
     gradePrices,
     platformMedians: {
@@ -476,7 +521,6 @@ export async function GET(req: NextRequest) {
     fromCache: false,
   };
 
-  // 3. Save to Supabase 12h cache only when live eBay sold data or grade prices were fetched
   if (supabase && liveEbay.length > 0) {
     try {
       await supabase.from("market_cache").upsert(
@@ -488,7 +532,7 @@ export async function GET(req: NextRequest) {
         { onConflict: "cache_key" }
       );
     } catch {
-      // ignore if table not created yet
+      // ignore
     }
   }
 
