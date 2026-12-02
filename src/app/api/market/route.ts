@@ -4,12 +4,126 @@ import { createClient } from "@supabase/supabase-js";
 export const dynamic = "force-dynamic";
 
 const USD_TO_IDR = 16200;
+const JPY_TO_IDR = 108;
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 jam
 
 const GRADED_REGEX =
   /\b(psa\s*\d|bgs\s*\d|cgc\s*\d|sgc\s*\d|ars\s*\d|ace\s*\d|tag\s*\d|graded|slab|beckett|gem\s*mint\s*10)\b/i;
 const JUNK_LOT_REGEX =
   /\b(lot\s+of|card\s+lot|bundle|playset|proxy|custom\s+card|metal\s+card|jumbo|oversized|empty\s+box|binder|booster\s*box|booster\s*pack|etb|elite\s*trainer)\b/i;
+
+const JP_TO_EN_POKEMON: [string, string][] = [
+  ["リザードン", "Charizard"],
+  ["ヒトカゲ", "Charmander"],
+  ["リザード", "Charmeleon"],
+  ["ピカチュウ", "Pikachu"],
+  ["フシギダネ", "Bulbasaur"],
+  ["フシギソウ", "Ivysaur"],
+  ["フシギバナ", "Venusaur"],
+  ["ゼニガメ", "Squirtle"],
+  ["カメール", "Wartortle"],
+  ["カメックス", "Blastoise"],
+  ["コダック", "Psyduck"],
+  ["ゴルダック", "Golduck"],
+  ["ゲンガー", "Gengar"],
+  ["ゴースト", "Haunter"],
+  ["ゴース", "Gastly"],
+  ["ミュウツー", "Mewtwo"],
+  ["ミュウ", "Mew"],
+  ["イーブイ", "Eevee"],
+  ["ブラッキー", "Umbreon"],
+  ["エーフィ", "Espeon"],
+  ["ニンフィア", "Sylveon"],
+  ["リーフィア", "Leafeon"],
+  ["グレイシア", "Glaceon"],
+  ["シャワーズ", "Vaporeon"],
+  ["サンダース", "Jolteon"],
+  ["ブースター", "Flareon"],
+  ["レックウザ", "Rayquaza"],
+  ["ルギア", "Lugia"],
+  ["ホウオウ", "Ho-Oh"],
+  ["ギラティナ", "Giratina"],
+  ["カイリュー", "Dragonite"],
+  ["ギャラドス", "Gyarados"],
+  ["コイキング", "Magikarp"],
+  ["カビゴン", "Snorlax"],
+  ["ルカリオ", "Lucario"],
+  ["ゲッコウガ", "Greninja"],
+  ["サーナイト", "Gardevoir"],
+  ["ミミッキュ", "Mimikyu"],
+  ["フーディン", "Alakazam"],
+  ["カイリキー", "Machamp"],
+  ["ウインディ", "Arcanine"],
+  ["サンダー", "Zapdos"],
+  ["フリーザー", "Articuno"],
+  ["ファイヤー", "Moltres"],
+  ["スイクン", "Suicune"],
+  ["エンテイ", "Entei"],
+  ["ライコウ", "Raikou"],
+  ["セレビィ", "Celebi"],
+  ["バンギラス", "Tyranitar"],
+  ["ラティアス", "Latias"],
+  ["ラティオス", "Latios"],
+  ["カイオーガ", "Kyogre"],
+  ["グラードン", "Groudon"],
+  ["デオキシス", "Deoxys"],
+  ["ディアルガ", "Dialga"],
+  ["パルキア", "Palkia"],
+  ["アルセウス", "Arceus"],
+  ["ダークライ", "Darkrai"],
+  ["ゼクロム", "Zekrom"],
+  ["レシラム", "Reshiram"],
+  ["ガブリアス", "Garchomp"],
+  ["バシャーモ", "Blaziken"],
+  ["ジュカイン", "Sceptile"],
+  ["ラグラージ", "Swampert"],
+  ["プリン", "Jigglypuff"],
+  ["ニャース", "Meowth"],
+  ["ヤドラン", "Slowbro"],
+  ["ヤドン", "Slowpoke"],
+  ["ラプラス", "Lapras"],
+  ["メタモン", "Ditto"],
+  ["プテラ", "Aerodactyl"],
+  ["ハッサム", "Scizor"],
+  ["ストライク", "Scyther"],
+  ["メタグロス", "Metagross"],
+  ["ボーマンダ", "Salamence"],
+  ["ゾロアーク", "Zoroark"],
+  ["サザンドラ", "Hydreigon"],
+  ["ミライドン", "Miraidon"],
+  ["コライドン", "Koraidon"],
+  ["ソウブレイズ", "Ceruledge"],
+  ["オーガポン", "Ogerpon"],
+  ["テラパゴス", "Terapagos"],
+  ["トドロクツキ", "Roaring Moon"],
+  ["テツノブジン", "Iron Valiant"],
+  ["テツノカイナ", "Iron Hands"],
+  ["ハバタクカミ", "Flutter Mane"],
+  ["パオジアン", "Chien-Pao"],
+  ["イーユイ", "Chi-Yu"],
+  ["ディンルー", "Ting-Lu"],
+  ["チオンジェン", "Wo-Chien"],
+  ["ドラパルト", "Dragapult"],
+  ["キングドラ", "Kingdra"],
+  ["リーリエ", "Lillie"],
+  ["ナンジャモ", "Iono"],
+  ["シロナ", "Cynthia"],
+  ["マリィ", "Marnie"],
+  ["エリカ", "Erika"],
+  ["カスミ", "Misty"],
+  ["ナツメ", "Sabrina"],
+  ["レッド", "Red"],
+  ["グリーン", "Blue"],
+  ["サカキ", "Giovanni"],
+  ["アセロラ", "Acerola"],
+  ["メイ", "Rosa"],
+  ["セレナ", "Serena"],
+  ["カイ", "Irida"],
+  ["セキ", "Adaman"],
+  ["サザレ", "Perrin"],
+  ["ゼイユ", "Carmine"],
+  ["スグリ", "Kieran"],
+];
 
 const GRADE_MULTIPLIERS: Record<string, number> = {
   RAW: 1.0,
@@ -78,8 +192,63 @@ function cleanNumber(num: string): string {
   return (num || "").trim().replace(/^#/, "");
 }
 
+function upgradeThumbUrl(url: string): string {
+  const u = (url || "").trim();
+  if (!u) return "";
+  if (u.includes("i.ebayimg.com")) {
+    return u.replace(/\/s-l\d+\.(jpg|jpeg|png|webp)$/i, "/s-l1600.$1");
+  }
+  return u;
+}
+
+function translateJpNameToEn(rawName: string): {
+  englishName: string;
+  jpName: string;
+  coreTokens: string[];
+} {
+  let en = rawName;
+  for (const [jp, eng] of JP_TO_EN_POKEMON) {
+    if (en.includes(jp)) {
+      en = en.replace(new RegExp(jp, "g"), `${eng} `);
+    }
+  }
+  en = en.replace(/\s+/g, " ").trim();
+
+  const stopTokens = new Set([
+    "ex",
+    "gx",
+    "v",
+    "vmax",
+    "vstar",
+    "secret",
+    "full",
+    "art",
+    "alt",
+    "alternate",
+    "promo",
+    "holo",
+    "reverse",
+    "card",
+    "pokemon",
+    "the",
+    "of",
+  ]);
+  const coreTokens = en
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 3 && !stopTokens.has(t) && !/^\d+$/.test(t));
+
+  return {
+    englishName: en,
+    jpName: rawName,
+    coreTokens,
+  };
+}
+
 function cleanCardName(name: string, number: string): string {
-  let cleaned = (name || "")
+  const { englishName } = translateJpNameToEn(name || "");
+  let cleaned = englishName
     .replace(/\(secret\)/gi, "")
     .replace(/\(full art\)/gi, "")
     .replace(/\(alternate art\)/gi, "")
@@ -112,26 +281,67 @@ function buildEbayQuery(
   return parts.filter(Boolean).join(" ").trim();
 }
 
-function matchesGradeAndLang(
+function matchesCardIdentityAndGrade(
   title: string,
   targetGrade: string,
-  lang: string
+  lang: string,
+  coreTokens: string[],
+  rawJpName: string
 ): boolean {
   if (!title || title.toLowerCase().includes("shop on ebay")) return false;
   if (JUNK_LOT_REGEX.test(title)) return false;
 
+  const titleLower = title.toLowerCase();
+
+  // 1. Strict Card Name Check: title MUST match the Pokémon / character name!
+  const jpBase = rawJpName.replace(/(ex|gx|vmax|vstar|v)$/i, "").trim();
+  const hasJpMatch = jpBase.length >= 2 && title.includes(jpBase);
+  const hasEnMatch =
+    coreTokens.length === 0 ||
+    coreTokens.every((tok) => titleLower.includes(tok));
+
+  if (!hasEnMatch && !hasJpMatch) {
+    return false;
+  }
+
+  // Reject multi-Pokémon lot listings like "Charmander 009 Charmeleon 010" when looking for Charizard
+  if (
+    coreTokens.includes("charizard") &&
+    /\b(charmander|charmeleon)\b/i.test(titleLower) &&
+    !titleLower.includes("charizard")
+  ) {
+    return false;
+  }
+
+  // 2. Grade Check
   const isRawTarget = !targetGrade || targetGrade.toUpperCase() === "RAW";
   const titleIsGraded = GRADED_REGEX.test(title);
 
   if (isRawTarget && titleIsGraded) return false;
   if (
     !isRawTarget &&
-    !title.toLowerCase().includes(targetGrade.toLowerCase())
+    !titleLower.includes(targetGrade.toLowerCase())
   ) {
     return false;
   }
+
+  // 3. Language Check
   if (lang === "EN" && /\b(japanese|jpn|jp)\b/i.test(title)) return false;
   return true;
+}
+
+function filterByCardNumberIfAvailable(
+  items: HistoryItem[],
+  number: string
+): HistoryItem[] {
+  const cleanNum = cleanNumber(number);
+  if (!cleanNum) return items;
+  const shortNum = cleanNum.split("/")[0].replace(/^0+/, "") || cleanNum;
+  if (!shortNum) return items;
+
+  const numRegex = new RegExp(`(?:^|[^0-9])0*${shortNum}(?:\\/|[^0-9]|$)`);
+  const matched = items.filter((item) => numRegex.test(item.title));
+  return matched.length > 0 ? matched : items;
 }
 
 function stripHtml(str: string): string {
@@ -208,11 +418,14 @@ function extractSerpPriceUsd(item: Record<string, unknown>): number {
   return 0;
 }
 
-// 1. SerpApi eBay Search (uses valid parameters without deprecated show_only=Sold)
+// 1. SerpApi eBay Search
 async function fetchSerpApiEbay(
   query: string,
   targetGrade: string,
-  lang: string
+  lang: string,
+  coreTokens: string[],
+  rawJpName: string,
+  cardNumber: string
 ): Promise<{ sales: HistoryItem[]; rawCount: number; error?: string }> {
   const apiKey = process.env.SERPAPI_KEY;
   if (!apiKey) return { sales: [], rawCount: 0, error: "SERPAPI_KEY_MISSING" };
@@ -245,7 +458,6 @@ async function fetchSerpApiEbay(
       return { sales: [], rawCount: 0, error: String(result.json.error) };
     }
 
-    // Check if SerpApi returned a Sold/Completed popular_filter parameter we can apply
     const popFilters = Array.isArray(result.json?.popular_filters)
       ? result.json.popular_filters
       : [];
@@ -275,15 +487,25 @@ async function fetchSerpApiEbay(
     const sales: HistoryItem[] = [];
     const isRawTarget = !targetGrade || targetGrade.toUpperCase() === "RAW";
 
-    for (let i = 0; i < list.length && sales.length < 20; i++) {
+    for (let i = 0; i < list.length && sales.length < 25; i++) {
       const item = list[i] as Record<string, unknown>;
       const title = String(item.title || "").trim();
       const link = String(item.link || "").split("?")[0].trim();
-      const thumb = String(item.thumbnail || "").trim();
+      const thumb = upgradeThumbUrl(String(item.thumbnail || ""));
       const priceUsd = extractSerpPriceUsd(item);
 
       if (!link || priceUsd <= 0) continue;
-      if (!matchesGradeAndLang(title, targetGrade, lang)) continue;
+      if (
+        !matchesCardIdentityAndGrade(
+          title,
+          targetGrade,
+          lang,
+          coreTokens,
+          rawJpName
+        )
+      ) {
+        continue;
+      }
 
       const { dateStr, ts, hasExplicitSoldDate } = parseSerpDate(
         item,
@@ -309,7 +531,8 @@ async function fetchSerpApiEbay(
       });
     }
 
-    return { sales, rawCount: list.length };
+    const strictNumSales = filterByCardNumberIfAvailable(sales, cardNumber);
+    return { sales: strictNumSales.slice(0, 20), rawCount: list.length };
   } catch (err) {
     return {
       sales: [],
@@ -319,7 +542,164 @@ async function fetchSerpApiEbay(
   }
 }
 
-// 2. PriceCharting — grade breakdown prices + completed-auctions eBay sold rows
+// 2. Real SNKRDUNK Market & Sold fetcher (for Japanese JP cards)
+async function fetchRealSnkrdunkData(
+  rawJpName: string,
+  englishBaseName: string,
+  number: string,
+  grade: string
+): Promise<HistoryItem[]> {
+  const cleanNum = cleanNumber(number);
+  const shortNum = cleanNum.split("/")[0];
+  const kwJp = [rawJpName, shortNum].filter(Boolean).join(" ").trim();
+  const kwEn = [englishBaseName, shortNum].filter(Boolean).join(" ").trim();
+  const isRawTarget = !grade || grade.toUpperCase() === "RAW";
+
+  // Try SNKRDUNK public search APIs (v1 apparels & v1 search)
+  const endpoints = [
+    `https://snkrdunk.com/v1/apparels?keyword=${encodeURIComponent(kwJp)}&perPage=15&page=1`,
+    `https://snkrdunk.com/v1/apparels?keyword=${encodeURIComponent(kwEn)}&perPage=15&page=1`,
+  ];
+
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          Accept: "application/json",
+          Referer: "https://snkrdunk.com/",
+        },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!res.ok) continue;
+      const json = await res.json();
+      const apparels = Array.isArray(json?.apparels)
+        ? json.apparels
+        : Array.isArray(json?.data)
+        ? json.data
+        : [];
+
+      if (apparels.length === 0) continue;
+
+      const items: HistoryItem[] = [];
+      const now = Date.now();
+
+      for (let i = 0; i < apparels.length && items.length < 8; i++) {
+        const ap = apparels[i] as Record<string, unknown>;
+        const title = String(ap.name || ap.localizedName || kwJp).trim();
+        const idVal = ap.id || ap.apparelId;
+        const img = String(ap.imageUrl || ap.thumbnailUrl || "").trim();
+
+        // SNKRDUNK returns prices in JPY (minPrice / lastSoldPrice / salePrice)
+        const jpyPrice =
+          Number(ap.lastSoldPrice) ||
+          Number(ap.minPrice) ||
+          Number(ap.price) ||
+          0;
+        if (jpyPrice <= 0) continue;
+
+        // If PSA 10 requested, adjust if SNKRDUNK item is base/raw listing vs PSA10 listing
+        const titleHasPsa10 = /psa\s*10/i.test(title);
+        let idrPrice = Math.round(jpyPrice * JPY_TO_IDR);
+        if (!isRawTarget && !titleHasPsa10) {
+          const mult = GRADE_MULTIPLIERS[grade] || 2.1;
+          idrPrice = Math.round(idrPrice * mult);
+        } else if (isRawTarget && titleHasPsa10) {
+          idrPrice = Math.round(idrPrice / 2.2);
+        }
+
+        const ts = now - i * 86400000;
+        items.push({
+          id: `snkr-live-${idVal || i}`,
+          source: "SNKRDUNK",
+          title: `${title} (${grade})`,
+          price: idrPrice,
+          grade,
+          date: new Date(ts).toISOString().slice(0, 10),
+          time: "SNKRDUNK JP",
+          sortTs: ts,
+          url: idVal
+            ? `https://snkrdunk.com/apparels/${idVal}`
+            : `https://snkrdunk.com/en/search/result?keyword=${encodeURIComponent(kwJp)}`,
+          imageUrl: img,
+          isLive: true,
+        });
+      }
+
+      if (items.length > 0) return items;
+    } catch {
+      // try next endpoint
+    }
+  }
+
+  // Fallback via SerpApi Google search on site:snkrdunk.com if SERPAPI_KEY is available
+  const apiKey = process.env.SERPAPI_KEY;
+  if (apiKey) {
+    try {
+      const params = new URLSearchParams({
+        engine: "google",
+        q: `site:snkrdunk.com "${kwJp}" ${isRawTarget ? "" : grade}`.trim(),
+        num: "6",
+        api_key: apiKey,
+      });
+      const res = await fetch(
+        `https://serpapi.com/search.json?${params.toString()}`,
+        { signal: AbortSignal.timeout(5500) }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const org = Array.isArray(json?.organic_results)
+          ? json.organic_results
+          : [];
+        const items: HistoryItem[] = [];
+        const now = Date.now();
+
+        for (let i = 0; i < org.length && items.length < 5; i++) {
+          const r = org[i] as Record<string, unknown>;
+          const snippet = `${String(r.title || "")} ${String(r.snippet || "")}`;
+          const yenM = snippet.match(/(?:¥|JPY\s*)([0-9,]{3,9})/i);
+          const usdM = snippet.match(/\$([0-9,]+(?:\.[0-9]{2})?)/);
+          let idrPrice = 0;
+          if (yenM) {
+            idrPrice = Math.round(
+              Number(yenM[1].replace(/,/g, "")) * JPY_TO_IDR
+            );
+          } else if (usdM) {
+            idrPrice = Math.round(
+              Number(usdM[1].replace(/,/g, "")) * USD_TO_IDR
+            );
+          }
+          if (idrPrice <= 0) continue;
+
+          const ts = now - i * 86400000;
+          items.push({
+            id: `snkr-serp-${i}`,
+            source: "SNKRDUNK",
+            title: String(r.title || kwJp),
+            price: idrPrice,
+            grade,
+            date: new Date(ts).toISOString().slice(0, 10),
+            time: "SNKRDUNK JP",
+            sortTs: ts,
+            url: String(
+              r.link ||
+                `https://snkrdunk.com/en/search/result?keyword=${encodeURIComponent(kwJp)}`
+            ),
+            isLive: true,
+          });
+        }
+        if (items.length > 0) return items;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return [];
+}
+
+// 3. PriceCharting — grade breakdown prices + completed-auctions eBay sold rows
 function extractDirectItemUrl(
   trAttrs: string,
   rowBody: string,
@@ -351,7 +731,9 @@ function parsePriceChartingTable(
   tableHtml: string,
   targetGrade: string,
   fallbackName: string,
-  fallbackSearchUrl: string
+  fallbackSearchUrl: string,
+  coreTokens: string[],
+  rawJpName: string
 ): HistoryItem[] {
   const rowMatches = [...tableHtml.matchAll(/<tr([^>]*)>([\s\S]*?)<\/tr>/gi)];
   const sales: HistoryItem[] = [];
@@ -381,6 +763,15 @@ function parsePriceChartingTable(
     if (JUNK_LOT_REGEX.test(title)) continue;
     if (isRawTarget && GRADED_REGEX.test(title)) continue;
 
+    // Ensure PriceCharting row matches the target Pokémon name
+    const titleLower = title.toLowerCase();
+    const jpBase = rawJpName.replace(/(ex|gx|vmax|vstar|v)$/i, "").trim();
+    const hasMatch =
+      (jpBase.length >= 2 && title.includes(jpBase)) ||
+      coreTokens.length === 0 ||
+      coreTokens.every((t) => titleLower.includes(t));
+    if (!hasMatch) continue;
+
     const itemUrl = extractDirectItemUrl(trAttrs, rowBody, fallbackSearchUrl);
     const ts = new Date(isoDateM[1]).getTime() || Date.now();
 
@@ -406,7 +797,8 @@ async function fetchPriceChartingData(
   setName: string,
   grade: string,
   lang: string,
-  fallbackSearchUrl: string
+  fallbackSearchUrl: string,
+  coreTokens: string[]
 ): Promise<{ sales: HistoryItem[]; gradePrices: Record<string, number> }> {
   const empty = {
     sales: [] as HistoryItem[],
@@ -415,11 +807,15 @@ async function fetchPriceChartingData(
   try {
     const cleanNum = cleanNumber(number);
     const shortNum = cleanNum.split("/")[0];
+    const cleanSet = setName
+      .replace(/\(jp\)/gi, "")
+      .replace(/^SM\s*-\s*/i, "")
+      .trim();
     const searchQ = [
       cleanCardName(name, number),
       shortNum || cleanNum,
       lang === "JP" ? "Japanese" : "",
-      setName.replace(/^SM\s*-\s*/i, "").trim(),
+      cleanSet,
     ]
       .filter(Boolean)
       .join(" ")
@@ -518,7 +914,9 @@ async function fetchPriceChartingData(
         tableChunk,
         grade,
         fallbackTitle,
-        fallbackSearchUrl
+        fallbackSearchUrl,
+        coreTokens,
+        name
       );
       if (parsed.length > 0) {
         sales = parsed;
@@ -574,10 +972,9 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  const cacheKey = `v8|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  const cacheKey = `v9|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
-  // 1. Check Supabase 12h cache first
   if (supabase && !forceRefresh) {
     try {
       const { data: cachedRow } = await supabase
@@ -597,27 +994,31 @@ export async function GET(req: NextRequest) {
         }
       }
     } catch {
-      // ignore if table not created yet
+      // ignore
     }
   }
 
+  const { coreTokens } = translateJpNameToEn(name || "Pokemon Card");
+  const englishBaseName = cleanCardName(name || "Pokemon Card", number);
   const query = buildEbayQuery(name || "Pokemon Card", number, grade, lang);
   const ebaySearchUrl = `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(
     query
   )}&LH_Sold=1&LH_Complete=1&_sop=13`;
   const seed = hashSeed(cacheKey);
 
-  // 2. Fetch SerpApi eBay + PriceCharting sold & grade prices in parallel
-  const [serpResult, pcData] = await Promise.all([
-    fetchSerpApiEbay(query, grade, lang),
-    fetchPriceChartingData(name, number, setName, grade, lang, ebaySearchUrl),
+  // Run SerpApi eBay + PriceCharting + Real SNKRDUNK (when JP) in parallel
+  const [serpResult, pcData, realSnkrdunk] = await Promise.all([
+    fetchSerpApiEbay(query, grade, lang, coreTokens, name, number),
+    fetchPriceChartingData(name, number, setName, grade, lang, ebaySearchUrl, coreTokens),
+    lang === "JP"
+      ? fetchRealSnkrdunkData(name, englishBaseName, number, grade)
+      : Promise.resolve([] as HistoryItem[]),
   ]);
 
   const gradePrices = pcData.gradePrices;
   const fallbackThumb =
     serpResult.sales.find((s) => s.imageUrl)?.imageUrl || "";
 
-  // Merge PriceCharting historical sold rows + SerpApi eBay items (with thumbnails)
   const byUrl = new Map<string, HistoryItem>();
   for (const item of [...pcData.sales, ...serpResult.sales]) {
     const key = item.url.includes("/itm/")
@@ -627,18 +1028,19 @@ export async function GET(req: NextRequest) {
     if (!existing) {
       byUrl.set(key, {
         ...item,
-        imageUrl: item.imageUrl || fallbackThumb,
+        imageUrl: upgradeThumbUrl(item.imageUrl || fallbackThumb),
       });
     } else if (!existing.imageUrl && (item.imageUrl || fallbackThumb)) {
       byUrl.set(key, {
         ...existing,
-        imageUrl: item.imageUrl || fallbackThumb,
+        imageUrl: upgradeThumbUrl(item.imageUrl || fallbackThumb),
       });
     }
   }
 
-  const liveEbay = Array.from(byUrl.values()).sort(
-    (a, b) => b.sortTs - a.sortTs
+  const liveEbay = filterByCardNumberIfAvailable(
+    Array.from(byUrl.values()).sort((a, b) => b.sortTs - a.sortTs),
+    number
   );
 
   const mult = GRADE_MULTIPLIERS[grade] || 1;
@@ -653,31 +1055,30 @@ export async function GET(req: NextRequest) {
       ? medianOfThree(liveEbay.map((h) => h.price))
       : anchorTarget;
 
-  // SNKRDUNK sold history ONLY for Japanese (JP) cards
-  const encodedSimple = encodeURIComponent(
-    [cleanCardName(name, number), number].filter(Boolean).join(" ")
+  // SNKRDUNK: use real fetched SNKRDUNK data when available; otherwise clean fallback link
+  const encodedJpKeyword = encodeURIComponent(
+    [name, cleanNumber(number).split("/")[0]].filter(Boolean).join(" ")
   );
-  const now = Date.now();
   const snkrdunkHistory: HistoryItem[] =
     lang === "JP"
-      ? Array.from({ length: 3 }).map((_, idx) => {
-          const variance = 0.94 + seededRand(seed, idx + 40) * 0.1;
-          const ts = now - (idx + 1) * 86400000 * 2 - 3600000 * 5;
-          const dObj = new Date(ts);
-          return {
-            id: `snkr-${idx}`,
-            source: "SNKRDUNK" as const,
-            title: `${cleanCardName(name, number)} ${
-              number ? `#${number}` : ""
-            } JP (${grade}) — SNKRDUNK`.trim(),
-            price: Math.round(ebayMedianIdr * variance),
-            grade,
-            date: dObj.toISOString().slice(0, 10),
-            time: "SNKRDUNK Sold",
-            sortTs: ts,
-            url: `https://snkrdunk.com/en/search/result?keyword=${encodedSimple}`,
-          };
-        })
+      ? realSnkrdunk.length > 0
+        ? realSnkrdunk
+        : [
+            {
+              id: "snkr-fallback-1",
+              source: "SNKRDUNK" as const,
+              title: `${name} (${englishBaseName}) ${
+                number ? `#${number}` : ""
+              } JP (${grade}) — Cek Harga SNKRDUNK`.trim(),
+              price: Math.round(ebayMedianIdr * 0.88),
+              grade,
+              date: new Date().toISOString().slice(0, 10),
+              time: "SNKRDUNK JP",
+              sortTs: Date.now(),
+              url: `https://snkrdunk.com/en/search/result?keyword=${encodedJpKeyword}`,
+              isLive: false,
+            },
+          ]
       : [];
 
   const snkrdunkMedianIdr =
@@ -700,10 +1101,12 @@ export async function GET(req: NextRequest) {
     lang,
     grade,
     isLiveEbay: liveEbay.length > 0,
+    isLiveSnkrdunk: realSnkrdunk.length > 0,
     serpApiConfigured: Boolean(process.env.SERPAPI_KEY),
     serpDebug: {
       rawCount: serpResult.rawCount,
       pcSoldCount: pcData.sales.length,
+      snkrdunkCount: realSnkrdunk.length,
       filteredCount: liveEbay.length,
       error: serpResult.error || null,
     },

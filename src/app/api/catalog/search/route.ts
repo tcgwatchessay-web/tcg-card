@@ -24,7 +24,7 @@ export interface CatalogCard {
   source?: string;
 }
 
-// Fast dictionary for popular Pokemon & Trainers (EN -> JP)
+// Comprehensive EN -> JP dictionary for Pokémon & Trainers
 const EN_TO_JP_POKEMON: Record<string, string> = {
   pikachu: "ピカチュウ",
   charizard: "リザードン",
@@ -108,6 +108,18 @@ const EN_TO_JP_POKEMON: Record<string, string> = {
   ceruledge: "ソウブレイズ",
   ogerpon: "オーガポン",
   terapagos: "テラパゴス",
+  roaringmoon: "トドロクツキ",
+  "roaring moon": "トドロクツキ",
+  "iron valiant": "テツノブジン",
+  "iron hands": "テツノカイナ",
+  "flutter mane": "ハバタクカミ",
+  "chien-pao": "パオジアン",
+  "chi-yu": "イーユイ",
+  "ting-lu": "ディンルー",
+  "wo-chien": "チオンジェン",
+  dragapult: "ドラパルト",
+  kingdra: "キングドラ",
+  umbreonex: "ブラッキーex",
   lillie: "リーリエ",
   iono: "ナンジャモ",
   cynthia: "シロナ",
@@ -118,7 +130,41 @@ const EN_TO_JP_POKEMON: Record<string, string> = {
   red: "レッド",
   blue: "グリーン",
   giovanni: "サカキ",
+  acerola: "アセロラ",
+  rosa: "メイ",
+  serena: "セレナ",
+  irida: "カイ",
+  adaman: "セキ",
+  perrin: "サザレ",
+  carmine: "ゼイユ",
+  kieran: "スグリ",
 };
+
+const MODIFIER_WORDS = new Set([
+  "mega",
+  "dark",
+  "light",
+  "shining",
+  "radiant",
+  "alolan",
+  "galarian",
+  "hisuian",
+  "paldean",
+  "ex",
+  "gx",
+  "v",
+  "vmax",
+  "vstar",
+  "prime",
+  "break",
+  "tag",
+  "team",
+  "star",
+  "lv",
+  "lvx",
+  "delta",
+  "species",
+]);
 
 function getSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -151,24 +197,50 @@ function looksLikeJapanese(str: string): boolean {
   return /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(str);
 }
 
+function upgradeImageUrl(rawUrl: string): string {
+  const url = (rawUrl || "").trim();
+  if (!url) return "";
+  if (url.includes("assets.tcgdex.net")) {
+    if (url.endsWith("/low.webp") || url.endsWith("/low.png")) {
+      return url.replace(/\/low\.(webp|png)$/i, "/high.webp");
+    }
+    if (!/\.(webp|png|jpg|jpeg)$/i.test(url)) {
+      return `${url.replace(/\/$/, "")}/high.webp`;
+    }
+  }
+  if (url.includes("images.pokemontcg.io") && url.endsWith(".png") && !url.endsWith("_hires.png")) {
+    return url.replace(/\.png$/i, "_hires.png");
+  }
+  return url;
+}
+
 async function resolveJapanesePokemonName(rawQuery: string): Promise<string | null> {
-  const tokens = normalizeText(rawQuery)
+  const cleanedTokens = normalizeText(rawQuery)
     .split(/\s+/)
+    .map((t) => t.replace(/[^a-z0-9-]/g, ""))
     .filter((t) => t && !/^[0-9]+(\/[0-9]+)?$/.test(t));
-  if (tokens.length === 0) return null;
 
-  const first = tokens[0].replace(/[^a-z0-9-]/g, "");
-  if (!first) return null;
+  if (cleanedTokens.length === 0) return null;
 
-  if (EN_TO_JP_POKEMON[first]) {
-    return EN_TO_JP_POKEMON[first];
+  // 1. Check multi-word match first (e.g., "roaring moon", "iron valiant")
+  const joinedFull = cleanedTokens.join(" ");
+  if (EN_TO_JP_POKEMON[joinedFull]) {
+    return EN_TO_JP_POKEMON[joinedFull];
   }
 
-  // Dynamic fallback via PokéAPI for any other Pokémon species
-  if (first.length >= 3) {
+  // 2. Strip modifier words ("mega", "ex", "vmax", "vstar", etc.) to find core species/trainer name
+  const coreTokens = cleanedTokens.filter((t) => !MODIFIER_WORDS.has(t));
+  const candidate = coreTokens[0] || cleanedTokens[0];
+
+  if (EN_TO_JP_POKEMON[candidate]) {
+    return EN_TO_JP_POKEMON[candidate];
+  }
+
+  // 3. Dynamic fallback via PokéAPI for any other Pokémon species
+  if (candidate.length >= 3) {
     try {
       const res = await fetch(
-        `https://pokeapi.co/api/v2/pokemon-species/${encodeURIComponent(first)}`,
+        `https://pokeapi.co/api/v2/pokemon-species/${encodeURIComponent(candidate)}`,
         { signal: AbortSignal.timeout(2500) }
       );
       if (res.ok) {
@@ -206,6 +278,7 @@ function makeCard(params: {
     params.raw_price_idr && params.raw_price_idr > 0
       ? Math.round(params.raw_price_idr)
       : Math.round(usd * USD_TO_IDR);
+  const hdImage = upgradeImageUrl(params.image_url);
 
   return {
     id: params.id,
@@ -219,8 +292,8 @@ function makeCard(params: {
     card_number: params.card_number || "",
     number: params.card_number || "",
     rarity: params.rarity || "",
-    image_url: params.image_url || "",
-    imageUrl: params.image_url || "",
+    image_url: hdImage,
+    imageUrl: hdImage,
     market_price_usd: usd,
     rawPrice: idr,
     source: params.source,
@@ -361,7 +434,6 @@ async function searchTCGdex(
       const numPart = tokens.find((t) => /^[0-9]+(\/[0-9]+)?$/.test(t));
 
       if (langCode === "ja") {
-        // For JP: use Japanese text directly if user typed Japanese, otherwise use translated Japanese name
         const jaName = looksLikeJapanese(namePart) ? namePart : jpTranslatedName;
         if (jaName) {
           endpoints.push(
@@ -398,7 +470,7 @@ async function searchTCGdex(
 
     for (const res of responses) {
       if (res.status !== "fulfilled" || !Array.isArray(res.value)) continue;
-      for (const item of res.value.slice(0, 80)) {
+      for (const item of res.value.slice(0, 100)) {
         if (!item?.id || seen.has(item.id)) continue;
         seen.add(item.id);
 
@@ -424,7 +496,19 @@ async function searchTCGdex(
       }
     }
 
-    // If user typed number + name (e.g. "charizard 199"), narrow down by number if present
+    // If user typed modifier like "ex", "vmax", "vstar", prioritize matching suffix
+    const lowerQ = normalizeText(trimmed);
+    const suffixMatch = lowerQ.match(/\b(ex|gx|vmax|vstar|v)\b/);
+    if (suffixMatch) {
+      const sfx = suffixMatch[1];
+      const withSuffix = results.filter((c) =>
+        normalizeText(c.name).includes(sfx)
+      );
+      if (withSuffix.length > 0) {
+        return withSuffix;
+      }
+    }
+
     const numToken = trimmed.split(/\s+/).find((t) => /^[0-9]+(\/[0-9]+)?$/.test(t));
     if (numToken) {
       const numClean = numToken.split("/")[0].replace(/^0+/, "");
@@ -457,7 +541,6 @@ async function searchPokemonTCGEn(q: string): Promise<CatalogCard[]> {
       const parts: string[] = [];
       if (nameTokens.length > 0) {
         const joined = nameTokens.join(" ");
-        // pokemontcg.io Lucene syntax: wildcard without quotes for single word, quoted phrase for multi-word
         parts.push(
           nameTokens.length === 1
             ? `name:*${joined}*`
@@ -531,7 +614,6 @@ async function searchPokemonTCGEn(q: string): Promise<CatalogCard[]> {
 }
 
 async function searchOnePiece(q: string): Promise<CatalogCard[]> {
-  // Require at least 2 characters so single-letter typing never floods results
   if (q.trim().length < 2) return [];
   try {
     const res = await fetch("https://optcgapi.com/api/allSetCards/", {
@@ -633,7 +715,6 @@ export async function GET(req: NextRequest) {
   const wantEN = lang === "all" || lang === "en";
   const wantJP = lang === "all" || lang === "jp" || looksLikeJapanese(q);
 
-  // Translate English Pokemon name to Japanese if JP search is active
   const jpTranslatedName =
     wantPokemon && wantJP && !looksLikeJapanese(q)
       ? await resolveJapanesePokemonName(q)
@@ -645,7 +726,6 @@ export async function GET(req: NextRequest) {
 
   if (wantPokemon) {
     if (wantEN) {
-      // Put pokemontcg.io first so priced cards win deduplication over unpriced TCGdex cards
       tasks.push(searchPokemonTCGEn(q));
       tasks.push(searchTCGdex(q, "en", null));
     }
@@ -668,6 +748,7 @@ export async function GET(req: NextRequest) {
     for (const card of s.value) {
       if (lang !== "all" && card.language.toLowerCase() !== lang) continue;
       if (game !== "all" && card.game !== game) continue;
+      if (lang === "en" && looksLikeJapanese(card.name)) continue;
 
       const cleanNum = normalizeText(card.card_number).split("/")[0].replace(/^0+/, "");
       const dedupeKey = `${card.game}|${card.language}|${normalizeText(
@@ -680,7 +761,6 @@ export async function GET(req: NextRequest) {
       if (!existing) {
         byKey.set(dedupeKey, card);
       } else {
-        // Merge: prefer the card that has a real price and/or image
         if ((card.rawPrice || 0) > (existing.rawPrice || 0)) {
           byKey.set(dedupeKey, {
             ...card,
@@ -701,7 +781,6 @@ export async function GET(req: NextRequest) {
   const combined = Array.from(byKey.values());
   const qLower = normalizeText(q);
 
-  // Sort: Priced cards first, then exact name/number match, then cards with images
   combined.sort((a, b) => {
     const aHasPrice = a.rawPrice > 0 ? 1 : 0;
     const bHasPrice = b.rawPrice > 0 ? 1 : 0;

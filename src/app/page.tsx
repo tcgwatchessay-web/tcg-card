@@ -96,6 +96,25 @@ function getSourceBadge(src: string) {
   if (src === "COLLECTR") return "bg-violet-100 text-violet-700";
   return "bg-slate-100 text-slate-700";
 }
+function upgradeCardImage(rawUrl: string) {
+  const url = String(rawUrl || "").trim();
+  if (!url) return "";
+  if (url.includes("i.ebayimg.com")) {
+    return url.replace(/\/s-l\d+\.(jpg|jpeg|png|webp)$/i, "/s-l1600.$1");
+  }
+  if (url.includes("assets.tcgdex.net")) {
+    if (url.endsWith("/low.webp") || url.endsWith("/low.png")) {
+      return url.replace(/\/low\.(webp|png)$/i, "/high.webp");
+    }
+    if (!/\.(webp|png|jpg|jpeg)$/i.test(url)) {
+      return `${url.replace(/\/$/, "")}/high.webp`;
+    }
+  }
+  if (url.includes("images.pokemontcg.io") && url.endsWith(".png") && !url.endsWith("_hires.png")) {
+    return url.replace(/\.png$/i, "_hires.png");
+  }
+  return url;
+}
 
 function cleanOrphanedTransactions(nextCards: any[], nextSales: any[], nextTx: any[]) {
   const activeCardIds = new Set(
@@ -137,9 +156,10 @@ export default function TCGVaultApp() {
   const [searchResults, setSearchResults] = useState<any[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
 
-  // Refs to prevent race conditions (stale One Piece / previous query overwriting current results)
+  // Refs to prevent race conditions & trigger instant mobile keyboard on 1st tap
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchReqIdRef = useRef<number>(0);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Detail & Market API states
   const [detailCard, setDetailCard] = useState<any>(null);
@@ -855,13 +875,27 @@ export default function TCGVaultApp() {
 
               <div className="max-w-2xl mx-auto md:text-center space-y-3">
                 <h1 className="hidden md:block text-2xl font-black text-slate-900">Cek Harga Market & Kelola Inventory TCG</h1>
-                <button
-                  onClick={() => setPage("search")}
-                  className="w-full bg-white border border-slate-300 shadow-sm rounded-full px-4 py-3 flex items-center gap-3 text-left hover:border-blue-500 transition"
+                <div
+                  onClick={() => {
+                    setPage("search");
+                    requestAnimationFrame(() => searchInputRef.current?.focus());
+                    setTimeout(() => searchInputRef.current?.focus(), 30);
+                  }}
+                  className="w-full bg-white border-2 border-slate-200 shadow-md rounded-2xl px-5 py-4 flex items-center gap-3.5 text-left hover:border-blue-500 cursor-text transition"
                 >
-                  <Search className="w-4 h-4 text-slate-400 shrink-0" />
-                  <span className="text-sm text-slate-400 truncate">Cari Pokémon (EN/JP), One Piece, Yu-Gi-Oh!, atau angka (199/165)...</span>
-                </button>
+                  <Search className="w-5 h-5 text-blue-600 shrink-0" />
+                  <input
+                    type="text"
+                    readOnly
+                    value={searchQuery}
+                    onFocus={() => {
+                      setPage("search");
+                      requestAnimationFrame(() => searchInputRef.current?.focus());
+                    }}
+                    placeholder="Cari Pokémon (EN/JP), One Piece, Yu-Gi-Oh!, atau nomor (199/165)..."
+                    className="w-full bg-transparent text-base text-slate-700 placeholder-slate-400 outline-none cursor-text"
+                  />
+                </div>
 
                 <div className="pt-1">
                   <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2 md:text-center">Sumber Data Pasar</p>
@@ -951,9 +985,9 @@ export default function TCGVaultApp() {
         {/* FULL-SCREEN / WIDE SEARCH */}
         {page === "search" && (
           <div>
-            <div className="bg-white px-4 md:px-6 py-3.5 border-b border-slate-200 sticky top-0 md:top-16 z-20 space-y-3">
-              <div className="flex items-center gap-2 max-w-3xl">
-                <button onClick={() => setPage(tab)} className="p-2 rounded-full hover:bg-slate-100 shrink-0">
+            <div className="bg-white px-4 md:px-6 py-4 border-b border-slate-200 sticky top-0 md:top-16 z-20 space-y-3.5">
+              <div className="flex items-center gap-3 w-full max-w-5xl">
+                <button onClick={() => setPage(tab)} className="p-2.5 rounded-full hover:bg-slate-100 shrink-0">
                   <ChevronLeft className="w-5 h-5" />
                 </button>
                 <form
@@ -963,12 +997,14 @@ export default function TCGVaultApp() {
                   }}
                   className="relative flex-1"
                 >
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3 md:top-2.5" />
+                  <Search className="w-5 h-5 text-slate-400 absolute left-4 top-3.5" />
                   <input
+                    ref={searchInputRef}
+                    autoFocus
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Cari nama, kartu Jepang (Charizard / ピカチュウ), atau nomor (199, OP05-119)..."
-                    className="w-full bg-slate-100 border border-slate-200 rounded-full pl-10 pr-10 py-2.5 md:py-2 text-base md:text-sm outline-none focus:bg-white focus:border-blue-500"
+                    placeholder="Cari nama kartu, Pokémon Jepang (Charizard / ピカチュウ), atau nomor (199, OP05-119)..."
+                    className="w-full bg-slate-100 border-2 border-slate-200 rounded-2xl pl-12 pr-12 py-3 text-base outline-none focus:bg-white focus:border-blue-500 shadow-xs transition"
                   />
                   {searchQuery && (
                     <button
@@ -976,10 +1012,11 @@ export default function TCGVaultApp() {
                       onClick={() => {
                         setSearchQuery("");
                         setSearchResults([]);
+                        searchInputRef.current?.focus();
                       }}
-                      className="absolute right-2.5 top-2 md:top-1.5 w-6 h-6 rounded-full bg-slate-200 flex items-center justify-center"
+                      className="absolute right-3 top-2.5 w-7 h-7 rounded-full bg-slate-200 hover:bg-slate-300 flex items-center justify-center"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <X className="w-4 h-4" />
                     </button>
                   )}
                 </form>
@@ -989,8 +1026,11 @@ export default function TCGVaultApp() {
                   {["Semua", "Pokémon", "One Piece", "Yu-Gi-Oh!"].map((cat) => (
                     <button
                       key={cat}
-                      onClick={() => setSearchTcg(cat)}
-                      className={`shrink-0 px-3 py-1 rounded-full text-xs font-semibold border ${searchTcg === cat ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-600 border-slate-200"}`}
+                      onClick={() => {
+                        setSearchTcg(cat);
+                        if (searchQuery.trim()) runCatalogSearch(searchQuery, cat, searchLang);
+                      }}
+                      className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold border transition ${searchTcg === cat ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"}`}
                     >
                       {cat}
                     </button>
@@ -1000,13 +1040,16 @@ export default function TCGVaultApp() {
                 <div className="flex gap-1.5">
                   {[
                     { id: "ALL", label: "Semua Bahasa" },
-                    { id: "EN", label: "🇬🇧 EN" },
-                    { id: "JP", label: "🇯🇵 JP" },
+                    { id: "EN", label: "English (EN)" },
+                    { id: "JP", label: "Japanese (JP)" },
                   ].map((lg) => (
                     <button
                       key={lg.id}
-                      onClick={() => setSearchLang(lg.id)}
-                      className={`shrink-0 px-3 py-1 rounded-full text-xs font-semibold border ${searchLang === lg.id ? "bg-blue-600 text-white border-blue-600" : "bg-white text-slate-600 border-slate-200"}`}
+                      onClick={() => {
+                        setSearchLang(lg.id);
+                        if (searchQuery.trim()) runCatalogSearch(searchQuery, searchTcg, lg.id);
+                      }}
+                      className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold border transition ${searchLang === lg.id ? "bg-blue-600 text-white border-blue-600" : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"}`}
                     >
                       {lg.label}
                     </button>
@@ -1016,19 +1059,6 @@ export default function TCGVaultApp() {
             </div>
 
             <div className="p-4 md:p-6 space-y-3">
-              {!searchQuery.trim() && (
-                <div className="flex flex-wrap gap-2 pt-2">
-                  {["Pikachu", "Charizard", "Psyduck", "ピカチュウ", "199/165", "Umbreon", "Luffy", "OP05-119", "Blue-Eyes"].map((kw) => (
-                    <button
-                      key={kw}
-                      onClick={() => setSearchQuery(kw)}
-                      className="bg-white border border-slate-200 hover:border-blue-400 text-xs font-semibold px-3.5 py-2 rounded-full transition"
-                    >
-                      🔍 {kw}
-                    </button>
-                  ))}
-                </div>
-              )}
 
               {searchLoading && (
                 <div className="py-12 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
@@ -1116,7 +1146,7 @@ export default function TCGVaultApp() {
                   <button
                     type="button"
                     onClick={() => {
-                      const img = detailCard.imageUrl || detailCard.image_url;
+                      const img = upgradeCardImage(detailCard.imageUrl || detailCard.image_url);
                       if (img) setZoomedImg(img);
                     }}
                     className="group relative w-32 h-44 sm:w-28 sm:h-40 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center text-xs font-bold text-slate-400 cursor-zoom-in"
@@ -1124,7 +1154,7 @@ export default function TCGVaultApp() {
                   >
                     {(detailCard.imageUrl || detailCard.image_url) ? (
                       <>
-                        <img src={detailCard.imageUrl || detailCard.image_url} alt={detailCard.name} className="w-full h-full object-cover transition group-hover:scale-105" />
+                        <img src={upgradeCardImage(detailCard.imageUrl || detailCard.image_url)} alt={detailCard.name} className="w-full h-full object-contain transition group-hover:scale-105" />
                         <span className="absolute bottom-1.5 right-1.5 bg-slate-900/75 text-white p-1 rounded-full">
                           <ZoomIn className="w-3.5 h-3.5" />
                         </span>
@@ -1414,7 +1444,7 @@ export default function TCGVaultApp() {
                           {h.imageUrl && (
                             <button
                               type="button"
-                              onClick={() => setZoomedImg(h.imageUrl)}
+                              onClick={() => setZoomedImg(upgradeCardImage(h.imageUrl))}
                               title="Klik untuk perbesar foto listing eBay"
                               className="w-11 h-14 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 cursor-zoom-in"
                             >
@@ -1968,14 +1998,15 @@ export default function TCGVaultApp() {
           <button
             type="button"
             onClick={() => setZoomedImg(null)}
-            className="absolute top-4 right-4 bg-white/15 hover:bg-white/25 text-white rounded-full px-3.5 py-1.5 text-xs font-bold flex items-center gap-1"
+            className="absolute top-4 right-4 bg-white/15 hover:bg-white/25 text-white rounded-full px-4 py-2 text-xs font-bold flex items-center gap-1.5 shadow-lg"
           >
             <X className="w-4 h-4" /> Tutup
           </button>
           <img
-            src={zoomedImg}
+            src={upgradeCardImage(zoomedImg)}
             alt="Zoomed Card"
-            className="w-[82vw] max-w-[360px] sm:w-auto sm:min-w-[320px] sm:max-w-[460px] max-h-[82vh] rounded-2xl object-contain shadow-2xl"
+            style={{ imageRendering: "-webkit-optimize-contrast" }}
+            className="w-[82vw] max-w-[360px] max-h-[82vh] md:w-auto md:h-[78vh] md:max-h-[78vh] md:max-w-[560px] lg:max-w-[640px] rounded-2xl object-contain shadow-2xl bg-slate-900/40"
             onClick={(e) => e.stopPropagation()}
           />
         </div>
