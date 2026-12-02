@@ -1,4 +1,6 @@
-@import "tailwindcss";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
 
 :root {
   --bg-primary: #0b0f19;
@@ -15,7 +17,6 @@ body {
   touch-action: manipulation;
 }
 
-/* Prevent iOS/Android auto-zoom when focusing inputs */
 @media screen and (max-width: 768px) {
   input,
   select,
@@ -24,7 +25,6 @@ body {
   }
 }
 
-/* Custom sleek scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
