@@ -1,13 +1,44 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
 
-.no-scrollbar::-webkit-scrollbar { display: none; }
-.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+:root {
+  --bg-primary: #0b0f19;
+  --bg-card: #111827;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+}
 
-/* Cegah auto-zoom pada iOS/Android saat fokus ke input search atau form */
-@media (max-width: 768px) {
-  input, select, textarea {
+html,
+body {
+  background-color: var(--bg-primary);
+  color: #f3f4f6;
+  overflow-x: hidden;
+  -webkit-text-size-adjust: 100%;
+  touch-action: manipulation;
+}
+
+/* Prevent iOS/Android auto-zoom when focusing inputs */
+@media screen and (max-width: 768px) {
+  input,
+  select,
+  textarea {
     font-size: 16px !important;
   }
+}
+
+/* Custom sleek scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0b0f19;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #475569;
 }
