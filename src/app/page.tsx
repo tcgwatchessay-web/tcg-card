@@ -173,6 +173,107 @@ export default function TCGVaultApp() {
   const [txDesc, setTxDesc] = useState("");
   const [txDate, setTxDate] = useState(TODAY);
 
+  const syncReadyRef = useRef(false);
+  const skipNextPushRef = useRef(false);
+  const lastRemoteUpdatedRef = useRef<string>("");
+
+  const pushVaultToCloud = useCallback(
+    async (nextCards: any[], nextSales: any[], nextTx: any[], nextBatches: any[]) => {
+      try {
+        const res = await fetch("/api/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            vaultId: "default",
+            cards: nextCards,
+            sales: nextSales,
+            transactions: nextTx,
+            batches: nextBatches,
+          }),
+        });
+        const json = await res.json();
+        if (json?.ok && json?.updated_at) {
+          lastRemoteUpdatedRef.current = String(json.updated_at);
+        }
+      } catch {
+        // tetap aman tersimpan di localStorage jika offline
+      }
+    },
+    []
+  );
+
+  const pullVaultFromCloud = useCallback(
+    async (isInitial: boolean) => {
+      try {
+        const res = await fetch("/api/sync?vaultId=default", { cache: "no-store" });
+        const remote = await res.json();
+        if (!remote?.ok) {
+          if (isInitial) syncReadyRef.current = true;
+          return;
+        }
+
+        const rCards = Array.isArray(remote.cards) ? remote.cards : [];
+        const rSales = Array.isArray(remote.sales) ? remote.sales : [];
+        const rTx = Array.isArray(remote.transactions) ? remote.transactions : [];
+        const rBatches = Array.isArray(remote.batches) ? remote.batches : [];
+        const remoteHasData =
+          Boolean(remote.exists) &&
+          (rCards.length > 0 || rSales.length > 0 || rTx.length > 0 || rBatches.length > 0);
+
+        if (isInitial) {
+          let lCards: any[] = [];
+          let lSales: any[] = [];
+          let lTx: any[] = [];
+          let lBatches: any[] = [];
+          try {
+            lCards = JSON.parse(localStorage.getItem("tcgvault_v31_cards") || "[]");
+            lSales = JSON.parse(localStorage.getItem("tcgvault_v31_sales") || "[]");
+            lTx = JSON.parse(localStorage.getItem("tcgvault_v31_tx") || "[]");
+            lBatches = JSON.parse(localStorage.getItem("tcgvault_v31_batches") || "[]");
+          } catch {}
+          const localHasData =
+            lCards.length > 0 || lSales.length > 0 || lTx.length > 0 || lBatches.length > 0;
+
+          if (remoteHasData) {
+            skipNextPushRef.current = true;
+            lastRemoteUpdatedRef.current = String(remote.updated_at || "");
+            setCards(rCards);
+            setSales(rSales);
+            setTransactions(rTx);
+            setBatches(rBatches);
+            localStorage.setItem("tcgvault_v31_cards", JSON.stringify(rCards));
+            localStorage.setItem("tcgvault_v31_sales", JSON.stringify(rSales));
+            localStorage.setItem("tcgvault_v31_tx", JSON.stringify(rTx));
+            localStorage.setItem("tcgvault_v31_batches", JSON.stringify(rBatches));
+          } else if (localHasData) {
+            // Migrasi otomatis data lama di laptop ke Supabase
+            await pushVaultToCloud(lCards, lSales, lTx, lBatches);
+          }
+          syncReadyRef.current = true;
+          return;
+        }
+
+        // Background sync saat pindah tab/perangkat
+        const remoteTs = String(remote.updated_at || "");
+        if (remote.exists && remoteTs && remoteTs !== lastRemoteUpdatedRef.current) {
+          skipNextPushRef.current = true;
+          lastRemoteUpdatedRef.current = remoteTs;
+          setCards(rCards);
+          setSales(rSales);
+          setTransactions(rTx);
+          setBatches(rBatches);
+          localStorage.setItem("tcgvault_v31_cards", JSON.stringify(rCards));
+          localStorage.setItem("tcgvault_v31_sales", JSON.stringify(rSales));
+          localStorage.setItem("tcgvault_v31_tx", JSON.stringify(rTx));
+          localStorage.setItem("tcgvault_v31_batches", JSON.stringify(rBatches));
+        }
+      } catch {
+        if (isInitial) syncReadyRef.current = true;
+      }
+    },
+    [pushVaultToCloud]
+  );
+
   useEffect(() => {
     try {
       setCards(JSON.parse(localStorage.getItem("tcgvault_v31_cards") || "[]"));
@@ -181,7 +282,27 @@ export default function TCGVaultApp() {
       setBatches(JSON.parse(localStorage.getItem("tcgvault_v31_batches") || "[]"));
     } catch {}
     setHydrated(true);
-  }, []);
+    pullVaultFromCloud(true);
+  }, [pullVaultFromCloud]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible" && syncReadyRef.current) {
+        pullVaultFromCloud(false);
+      }
+    };
+    const handleFocus = () => {
+      if (syncReadyRef.current) {
+        pullVaultFromCloud(false);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("focus", handleFocus);
+    };
+  }, [pullVaultFromCloud]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -189,7 +310,18 @@ export default function TCGVaultApp() {
     localStorage.setItem("tcgvault_v31_sales", JSON.stringify(sales));
     localStorage.setItem("tcgvault_v31_tx", JSON.stringify(transactions));
     localStorage.setItem("tcgvault_v31_batches", JSON.stringify(batches));
-  }, [cards, sales, transactions, batches, hydrated]);
+
+    if (!syncReadyRef.current) return;
+    if (skipNextPushRef.current) {
+      skipNextPushRef.current = false;
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      pushVaultToCloud(cards, sales, transactions, batches);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [cards, sales, transactions, batches, hydrated, pushVaultToCloud]);
 
   // Safe, abortable catalog search
   const runCatalogSearch = useCallback(async (q: string, tcgFilter: string, langFilter: string) => {
