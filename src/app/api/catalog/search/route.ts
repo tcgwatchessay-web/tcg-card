@@ -1,220 +1,442 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { createClient } from "@supabase/supabase-js";
 
-const FETCH_HEADERS = {
-  "User-Agent": "TCGVaultApp/3.1 (https://tcgvault.vercel.app)",
-  Accept: "application/json",
-};
+export const dynamic = "force-dynamic";
 
-function isNumberToken(tok: string) {
-  return /^#?\d+[a-z]?(\/\d+)?$/i.test(tok) || /^[a-z]{1,4}\d{1,3}-\d{2,4}$/i.test(tok);
+export interface CatalogCard {
+  id: string;
+  name: string;
+  game: "pokemon" | "onepiece" | "yugioh";
+  language: "EN" | "JP";
+  set_name: string;
+  card_number: string;
+  rarity?: string;
+  image_url: string;
+  market_price_usd: number;
+  source?: string;
 }
 
-export async function GET(req: NextRequest) {
-  const q = (req.nextUrl.searchParams.get("q") || "").trim();
-  const game = (req.nextUrl.searchParams.get("game") || "ALL").toUpperCase();
-  const lang = (req.nextUrl.searchParams.get("lang") || "ALL").toUpperCase(); // ALL | EN | JP
-  if (!q) return NextResponse.json({ results: [], total: 0 });
+function getSupabase() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !key) return null;
+  return createClient(url, key, { auth: { persistSession: false } });
+}
 
-  const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const numberTokens = tokens.filter(isNumberToken).map((t) => t.replace(/^#/, ""));
-  const textTokens = tokens.filter((t) => !isNumberToken(t));
-  const firstWord = textTokens[0] || tokens[0] || q;
-  const firstNum = numberTokens[0] || "";
-  const isPureNumberSearch = textTokens.length === 0 && numberTokens.length > 0;
+function normalizeText(str: string): string {
+  return (str || "").toLowerCase().trim();
+}
 
-  const results: any[] = [];
-  const seen = new Set<string>();
+function looksLikeJapanese(str: string): boolean {
+  return /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(str);
+}
 
-  const pushUnique = (item: any) => {
-    const itemLang = item.lang || (String(item.set || "").includes("(JP)") || item.categoryId === 85 ? "JP" : "EN");
-    if (lang !== "ALL" && itemLang !== lang) return;
-    const key = `${item.tcg}::${itemLang}::${(item.name || "").toLowerCase()}::${(item.set || "").toLowerCase()}::${(item.number || "").toLowerCase()}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    results.push({ ...item, lang: itemLang });
-  };
+function matchesAllTokens(card: CatalogCard, tokens: string[]): boolean {
+  const haystack = normalizeText(
+    `${card.name} ${card.set_name} ${card.card_number} ${card.game} ${card.language}`
+  );
+  const compactNumber = normalizeText(card.card_number).replace(/[^a-z0-9]/g, "");
+  return tokens.every((t) => {
+    if (haystack.includes(t)) return true;
+    const cleanT = t.replace(/[^a-z0-9]/g, "");
+    if (cleanT && compactNumber.includes(cleanT)) return true;
+    return false;
+  });
+}
 
-  // 1. Cari di Database Supabase (mendukung multi-kata, angka/nomor kartu, EN & JP)
+async function searchSupabase(
+  q: string,
+  game: string,
+  lang: string
+): Promise<CatalogCard[]> {
+  const supabase = getSupabase();
+  if (!supabase) return [];
+
   try {
-    const sb = getSupabaseAdmin();
-    if (sb) {
-      let query = sb
-        .from("catalog_cards")
-        .select("*")
-        .order("market_price_idr", { ascending: false })
-        .limit(200);
+    const tokens = normalizeText(q)
+      .split(/\s+/)
+      .filter((t) => t.length > 0);
+    if (tokens.length === 0) return [];
 
-      if (game !== "ALL") query = query.eq("game", game);
-      if (lang === "JP") query = query.eq("tcgcsv_category_id", 85);
-      if (lang === "EN" && game === "POKEMON") query = query.eq("tcgcsv_category_id", 3);
+    let query = supabase.from("catalog_cards").select("*").limit(200);
 
-      for (const tok of tokens) {
-        const safeTok = tok.replace(/^#/, "").replace(/[,()]/g, "");
-        if (safeTok) {
-          query = query.or(`name.ilike.%${safeTok}%,set_name.ilike.%${safeTok}%,card_number.ilike.%${safeTok}%`);
-        }
+    if (game && game !== "all") {
+      query = query.ilike("game", `%${game}%`);
+    }
+
+    // Apply first token at DB level across name, set_name, card_number
+    const primary = tokens[0].replace(/[%_,()]/g, "");
+    if (primary) {
+      query = query.or(
+        `name.ilike.%${primary}%,set_name.ilike.%${primary}%,card_number.ilike.%${primary}%`
+      );
+    }
+
+    const { data, error } = await query;
+    if (error || !data) return [];
+
+    const mapped: CatalogCard[] = data.map((row: Record<string, unknown>) => {
+      const rawGame = normalizeText(String(row.game || "pokemon"));
+      const normalizedGame: "pokemon" | "onepiece" | "yugioh" =
+        rawGame.includes("one")
+          ? "onepiece"
+          : rawGame.includes("yu")
+          ? "yugioh"
+          : "pokemon";
+
+      const rawName = String(row.name || "");
+      const rawSet = String(row.set_name || "");
+      const rawLang = String(row.language || "").toUpperCase();
+      const detectedLang: "EN" | "JP" =
+        rawLang === "JP" ||
+        rawLang === "JA" ||
+        looksLikeJapanese(rawName) ||
+        normalizeText(rawSet).includes("japanese") ||
+        normalizeText(rawSet).includes("(jp)") ||
+        normalizeText(String(row.id || "")).includes("-jp")
+          ? "JP"
+          : "EN";
+
+      const priceUsd =
+        Number(row.market_price_usd) ||
+        (Number(row.market_price_idr) ? Number(row.market_price_idr) / 16200 : 0) ||
+        0;
+
+      return {
+        id: String(row.id || `${normalizedGame}-${rawName}-${row.card_number}`),
+        name: rawName,
+        game: normalizedGame,
+        language: detectedLang,
+        set_name: rawSet || "Unknown Set",
+        card_number: String(row.card_number || ""),
+        rarity: String(row.rarity || ""),
+        image_url: String(row.image_url || ""),
+        market_price_usd: Number(priceUsd.toFixed(2)),
+        source: "supabase",
+      };
+    });
+
+    return mapped.filter((c) => {
+      if (lang && lang !== "all" && c.language !== lang.toUpperCase()) {
+        return false;
       }
+      return matchesAllTokens(c, tokens);
+    });
+  } catch {
+    return [];
+  }
+}
 
-      const { data } = await query;
-      if (data && data.length > 0) {
-        data.forEach((d: any) => {
-          pushUnique({
-            id: d.id,
-            tcg: d.game === "ONE_PIECE" ? "One Piece" : d.game === "YUGIOH" ? "Yu-Gi-Oh!" : "Pokémon",
-            lang: d.tcgcsv_category_id === 85 ? "JP" : "EN",
-            name: d.name,
-            set: d.set_name,
-            number: d.card_number || "",
-            rawPrice: Number(d.market_price_idr || 250000),
-            imageUrl: d.image_url || "",
-          });
+async function searchTCGdex(
+  q: string,
+  langCode: "en" | "ja"
+): Promise<CatalogCard[]> {
+  try {
+    const trimmed = q.trim();
+    const isNumberQuery = /^[0-9]+(\/[0-9]+)?$/.test(trimmed);
+    const localNum = trimmed.split("/")[0].replace(/^0+/, "") || trimmed;
+
+    const endpoints: string[] = [];
+    if (isNumberQuery) {
+      endpoints.push(
+        `https://api.tcgdex.net/v2/${langCode}/cards?localId=${encodeURIComponent(trimmed)}`,
+        `https://api.tcgdex.net/v2/${langCode}/cards?localId=${encodeURIComponent(localNum)}`
+      );
+      if (localNum.length < 3) {
+        endpoints.push(
+          `https://api.tcgdex.net/v2/${langCode}/cards?localId=${encodeURIComponent(localNum.padStart(3, "0"))}`
+        );
+      }
+    } else {
+      const tokens = trimmed.split(/\s+/);
+      const namePart = tokens.filter((t) => !/^[0-9]+(\/[0-9]+)?$/.test(t)).join(" ");
+      const numPart = tokens.find((t) => /^[0-9]+(\/[0-9]+)?$/.test(t));
+
+      if (namePart) {
+        endpoints.push(
+          `https://api.tcgdex.net/v2/${langCode}/cards?name=${encodeURIComponent(namePart)}`
+        );
+      }
+      if (numPart) {
+        const cleanNum = numPart.split("/")[0];
+        endpoints.push(
+          `https://api.tcgdex.net/v2/${langCode}/cards?localId=${encodeURIComponent(cleanNum)}`
+        );
+      }
+    }
+
+    const responses = await Promise.allSettled(
+      endpoints.map((url) =>
+        fetch(url, {
+          headers: { "User-Agent": "TCGVault/3.1" },
+          signal: AbortSignal.timeout(6500),
+        }).then((r) => (r.ok ? r.json() : []))
+      )
+    );
+
+    const seen = new Set<string>();
+    const results: CatalogCard[] = [];
+
+    for (const res of responses) {
+      if (res.status !== "fulfilled" || !Array.isArray(res.value)) continue;
+      for (const item of res.value.slice(0, 80)) {
+        if (!item?.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+
+        const setPrefix = String(item.id).split("-")[0] || "Pokémon";
+        const imageBase = item.image ? `${item.image}/high.webp` : "";
+
+        results.push({
+          id: `tcgdex-${langCode}-${item.id}`,
+          name: String(item.name || "Unknown Card"),
+          game: "pokemon",
+          language: langCode === "ja" ? "JP" : "EN",
+          set_name:
+            langCode === "ja"
+              ? `${setPrefix.toUpperCase()} (JP)`
+              : setPrefix.toUpperCase(),
+          card_number: String(item.localId || ""),
+          image_url: imageBase,
+          market_price_usd: 0,
+          source: `tcgdex-${langCode}`,
         });
       }
     }
-  } catch {}
 
-  // 2. Live Multi-API Search paralel (EN + JP + pencarian nomor kartu/angka)
-  if (results.length < 60) {
-    const tasks: Promise<void>[] = [];
+    const tokens = normalizeText(q).split(/\s+/).filter(Boolean);
+    if (tokens.length > 1) {
+      const strict = results.filter((c) => matchesAllTokens(c, tokens));
+      if (strict.length > 0) return strict;
+    }
 
-    if (game === "ALL" || game === "POKEMON") {
-      // A. Pokémon TCG API v2 (mendukung search nama + angka nomor kartu!)
-      if (lang === "ALL" || lang === "EN") {
-        tasks.push((async () => {
-          try {
-            let apiQ = "";
-            if (isPureNumberSearch) {
-              const pureNum = firstNum.split("/")[0];
-              apiQ = `number:${encodeURIComponent(pureNum)}*`;
-            } else if (firstNum) {
-              const pureNum = firstNum.split("/")[0];
-              apiQ = `name:*${encodeURIComponent(firstWord)}* number:${encodeURIComponent(pureNum)}*`;
-            } else {
-              apiQ = `name:*${encodeURIComponent(firstWord)}*`;
-            }
-            const r1 = await fetch(`https://api.pokemontcg.io/v2/cards?q=${apiQ}&pageSize=100`, { headers: FETCH_HEADERS, next: { revalidate: 3600 } });
-            if (!r1.ok) return;
-            const j1 = await r1.json();
-            (j1.data || []).forEach((c: any) => {
-              const haystack = `${c.name} ${c.set?.name || ""} ${c.number || ""}/${c.set?.printedTotal || ""}`.toLowerCase();
-              if (!tokens.every((t) => haystack.includes(t.replace(/^#/, "")))) return;
-              const p = c.tcgplayer?.prices || {};
-              const po = p.holofoil || p.reverseHolofoil || p.normal || (Object.values(p)[0] as any);
-              const usd = Number(po?.market || po?.mid || 10);
-              pushUnique({
-                id: "pk-" + c.id,
-                tcg: "Pokémon",
-                lang: "EN",
-                name: c.name,
-                set: c.set?.name || "Pokémon TCG",
-                number: c.number ? `${c.number}${c.set?.printedTotal ? "/" + c.set.printedTotal : ""}` : "",
-                rawPrice: Math.max(50000, Math.round(usd * 16000)),
-                imageUrl: c.images?.small || "",
-              });
-            });
-          } catch {}
-        })());
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+async function searchPokemonTCGEn(q: string): Promise<CatalogCard[]> {
+  try {
+    const trimmed = q.trim();
+    const isNumberOnly = /^[0-9]+(\/[0-9]+)?$/.test(trimmed);
+    const numOnly = trimmed.split("/")[0];
+
+    let lucene = "";
+    if (isNumberOnly) {
+      lucene = `number:"${numOnly}" OR number:"${numOnly.replace(/^0+/, "")}"`;
+    } else {
+      const tokens = trimmed.split(/\s+/);
+      const numToken = tokens.find((t) => /^[0-9]+(\/[0-9]+)?$/.test(t));
+      const nameTokens = tokens.filter((t) => !/^[0-9]+(\/[0-9]+)?$/.test(t));
+      const parts: string[] = [];
+      if (nameTokens.length > 0) {
+        parts.push(`name:"*${nameTokens.join(" ")}*"`);
       }
+      if (numToken) {
+        parts.push(`number:"${numToken.split("/")[0]}"`);
+      }
+      lucene = parts.join(" ");
+    }
 
-      // B. TCGdex EN & JP (mendukung pencarian nama DAN localId/angka untuk kartu Jepang!)
-      const dexLangs = lang === "JP" ? ["ja"] : lang === "EN" ? ["en"] : ["en", "ja"];
-      for (const dl of dexLangs) {
-        tasks.push((async () => {
-          try {
-            const urls: string[] = [];
-            if (isPureNumberSearch) {
-              const pureNum = firstNum.split("/")[0];
-              urls.push(`https://api.tcgdex.net/v2/${dl}/cards?localId=${encodeURIComponent(pureNum)}`);
-              urls.push(`https://api.tcgdex.net/v2/${dl}/cards?name=${encodeURIComponent(pureNum)}`);
-            } else {
-              urls.push(`https://api.tcgdex.net/v2/${dl}/cards?name=${encodeURIComponent(firstWord)}`);
-              if (firstNum) {
-                urls.push(`https://api.tcgdex.net/v2/${dl}/cards?localId=${encodeURIComponent(firstNum.split("/")[0])}`);
-              }
-            }
-            const responses = await Promise.all(
-              urls.map((u) => fetch(u, { headers: FETCH_HEADERS, next: { revalidate: 3600 } }).catch(() => null))
-            );
-            for (const r of responses) {
-              if (!r || !r.ok) continue;
-              const arr = await r.json();
-              (Array.isArray(arr) ? arr : []).slice(0, 120).forEach((c: any) => {
-                const setCode = (c.id || "").split("-")[0].toUpperCase();
-                const haystack = `${c.name || ""} ${c.id || ""} ${setCode} ${c.localId || ""}`.toLowerCase();
-                if (!tokens.every((t) => haystack.includes(t.replace(/^#/, "")))) return;
-                pushUnique({
-                  id: `pkx-${dl}-${c.id}`,
-                  tcg: "Pokémon",
-                  lang: dl === "ja" ? "JP" : "EN",
-                  name: c.name,
-                  set: `${setCode || "Pokémon TCG"}${dl === "ja" ? " (JP)" : ""}`,
-                  number: c.localId || "",
-                  rawPrice: 350000,
-                  imageUrl: c.image ? `${c.image}/low.webp` : "",
-                });
-              });
-            }
-          } catch {}
-        })());
+    const url = `https://api.pokemontcg.io/v2/cards?q=${encodeURIComponent(
+      lucene
+    )}&pageSize=60&orderBy=-set.releaseDate`;
+
+    const res = await fetch(url, {
+      headers: { "User-Agent": "TCGVault/3.1" },
+      signal: AbortSignal.timeout(6500),
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const list = Array.isArray(json?.data) ? json.data : [];
+
+    return list.map((c: Record<string, unknown>) => {
+      const setObj = (c.set as Record<string, unknown>) || {};
+      const images = (c.images as Record<string, string>) || {};
+      const tcgp = (c.tcgplayer as Record<string, unknown>) || {};
+      const prices = (tcgp.prices as Record<string, Record<string, number>>) || {};
+      const firstPriceBucket = Object.values(prices)[0];
+      const market =
+        firstPriceBucket?.market ||
+        firstPriceBucket?.mid ||
+        firstPriceBucket?.low ||
+        0;
+
+      const total = setObj.printedTotal ? `/${setObj.printedTotal}` : "";
+      return {
+        id: `ptcg-${String(c.id)}`,
+        name: String(c.name || ""),
+        game: "pokemon" as const,
+        language: "EN" as const,
+        set_name: String(setObj.name || "Pokémon"),
+        card_number: `${String(c.number || "")}${total}`,
+        rarity: String(c.rarity || ""),
+        image_url: images.large || images.small || "",
+        market_price_usd: Number(Number(market || 0).toFixed(2)),
+        source: "pokemontcg",
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function searchOnePiece(q: string): Promise<CatalogCard[]> {
+  try {
+    const res = await fetch("https://optcgapi.com/api/allSetCards/", {
+      headers: { "User-Agent": "TCGVault/3.1" },
+      signal: AbortSignal.timeout(6500),
+    });
+    if (!res.ok) return [];
+    const list = await res.json();
+    if (!Array.isArray(list)) return [];
+
+    const tokens = normalizeText(q).split(/\s+/).filter(Boolean);
+    const matched: CatalogCard[] = [];
+
+    for (const item of list) {
+      const card: CatalogCard = {
+        id: `op-${item.card_set_id || item.card_image_id || Math.random()}`,
+        name: String(item.card_name || ""),
+        game: "onepiece",
+        language: "EN",
+        set_name: String(item.set_name || item.set_id || "One Piece"),
+        card_number: String(item.card_set_id || ""),
+        rarity: String(item.rarity || ""),
+        image_url: String(item.card_image || ""),
+        market_price_usd: Number(item.market_price || 0),
+        source: "optcgapi",
+      };
+      if (matchesAllTokens(card, tokens)) {
+        matched.push(card);
+        if (matched.length >= 80) break;
       }
     }
+    return matched;
+  } catch {
+    return [];
+  }
+}
 
-    // C. Yu-Gi-Oh! (YGOPRODeck: nama + kode set)
-    if (game === "ALL" || game === "YUGIOH") {
-      tasks.push((async () => {
-        try {
-          const r = await fetch(`https://db.ygoprodeck.com/api/v7/cardinfo.php?fname=${encodeURIComponent(firstWord)}&num=100&offset=0`, { headers: FETCH_HEADERS, next: { revalidate: 3600 } });
-          if (!r.ok) return;
-          const j = await r.json();
-          (j.data || []).forEach((c: any) => {
-            const setCodes = (c.card_sets || []).map((s: any) => `${s.set_name} ${s.set_code}`).join(" ");
-            const haystack = `${c.name} ${setCodes}`.toLowerCase();
-            if (!tokens.every((t) => haystack.includes(t.replace(/^#/, "")))) return;
-            const usd = Number(c.card_prices?.[0]?.tcgplayer_price || 5);
-            pushUnique({
-              id: "ygo-" + c.id,
-              tcg: "Yu-Gi-Oh!",
-              lang: "EN",
-              name: c.name,
-              set: c.card_sets?.[0]?.set_name || "Yu-Gi-Oh! TCG",
-              number: c.card_sets?.[0]?.set_code || "",
-              rawPrice: Math.max(50000, Math.round(usd * 16000)),
-              imageUrl: c.card_images?.[0]?.image_url_small || "",
-            });
-          });
-        } catch {}
-      })());
-    }
+async function searchYugioh(q: string): Promise<CatalogCard[]> {
+  try {
+    const trimmed = q.trim();
+    const isCode = /^[A-Za-z0-9]+-[A-Za-z0-9]+$/.test(trimmed);
+    const url = isCode
+      ? `https://db.ygoprodeck.com/api/v7/cardinfo.php?cardset=${encodeURIComponent(trimmed)}`
+      : `https://db.ygoprodeck.com/api/v7/cardinfo.php?fname=${encodeURIComponent(trimmed)}&num=60&offset=0`;
 
-    // D. One Piece (OPTCGAPI: semua set, ST, promo — mendukung pencarian nama & kode OP05-119 / angka!)
-    if (game === "ALL" || game === "ONE_PIECE") {
-      tasks.push((async () => {
-        try {
-          const r = await fetch("https://optcgapi.com/api/allSetCards/", { headers: FETCH_HEADERS, next: { revalidate: 86400 } });
-          if (!r.ok) return;
-          const list = await r.json();
-          (Array.isArray(list) ? list : []).forEach((c: any) => {
-            const haystack = `${c.card_name || ""} ${c.set_name || ""} ${c.set_id || ""} ${c.card_set_id || ""}`.toLowerCase();
-            if (!tokens.every((t) => haystack.includes(t.replace(/^#/, "")))) return;
-            const usd = Number(c.market_price || c.inventory_price || 5);
-            pushUnique({
-              id: "op-" + (c.card_set_id || "") + "-" + (c.card_image_id || c.card_name),
-              tcg: "One Piece",
-              lang: "EN",
-              name: c.card_name,
-              set: c.set_name || c.set_id || "One Piece Card Game",
-              number: c.card_set_id || "",
-              rawPrice: Math.max(50000, Math.round(usd * 16000)),
-              imageUrl: c.card_image || "",
-            });
-          });
-        } catch {}
-      })());
-    }
+    const res = await fetch(url, {
+      headers: { "User-Agent": "TCGVault/3.1" },
+      signal: AbortSignal.timeout(6500),
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const list = Array.isArray(json?.data) ? json.data : [];
 
-    await Promise.allSettled(tasks);
+    return list.slice(0, 60).map((c: Record<string, unknown>) => {
+      const sets = Array.isArray(c.card_sets) ? c.card_sets : [];
+      const firstSet = (sets[0] as Record<string, string>) || {};
+      const imgs = Array.isArray(c.card_images) ? c.card_images : [];
+      const firstImg = (imgs[0] as Record<string, string>) || {};
+      const prices = Array.isArray(c.card_prices) ? c.card_prices : [];
+      const firstPrice = (prices[0] as Record<string, string>) || {};
+      const market =
+        Number(firstPrice.tcgplayer_price) ||
+        Number(firstPrice.ebay_price) ||
+        0;
+
+      return {
+        id: `ygo-${String(c.id)}`,
+        name: String(c.name || ""),
+        game: "yugioh" as const,
+        language: "EN" as const,
+        set_name: firstSet.set_name || "Yu-Gi-Oh!",
+        card_number: firstSet.set_code || String(c.id || ""),
+        rarity: firstSet.set_rarity || "",
+        image_url: firstImg.image_url || firstImg.image_url_small || "",
+        market_price_usd: Number(market.toFixed(2)),
+        source: "ygoprodeck",
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function GET(req: NextRequest) {
+  const { searchParams } = new URL(req.url);
+  const q = (searchParams.get("q") || "").trim();
+  const game = normalizeText(searchParams.get("game") || "all");
+  const lang = normalizeText(searchParams.get("lang") || "all");
+
+  if (!q) {
+    return NextResponse.json({ results: [], total: 0 });
   }
 
-  return NextResponse.json({ results: results.slice(0, 200), total: results.length });
+  const tasks: Promise<CatalogCard[]>[] = [searchSupabase(q, game, lang)];
+
+  const wantPokemon = game === "all" || game === "pokemon";
+  const wantOnePiece = game === "all" || game === "onepiece";
+  const wantYugioh = game === "all" || game === "yugioh";
+
+  const wantEN = lang === "all" || lang === "en";
+  const wantJP = lang === "all" || lang === "jp" || looksLikeJapanese(q);
+
+  if (wantPokemon) {
+    if (wantEN) {
+      tasks.push(searchPokemonTCGEn(q));
+      tasks.push(searchTCGdex(q, "en"));
+    }
+    if (wantJP) {
+      tasks.push(searchTCGdex(q, "ja"));
+    }
+  }
+  if (wantOnePiece && wantEN) {
+    tasks.push(searchOnePiece(q));
+  }
+  if (wantYugioh && wantEN) {
+    tasks.push(searchYugioh(q));
+  }
+
+  const settled = await Promise.allSettled(tasks);
+  const combined: CatalogCard[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const s of settled) {
+    if (s.status !== "fulfilled") continue;
+    for (const card of s.value) {
+      if (lang !== "all" && card.language.toLowerCase() !== lang) continue;
+      if (game !== "all" && card.game !== game) continue;
+
+      const dedupeKey = `${card.game}|${card.language}|${normalizeText(
+        card.name
+      )}|${normalizeText(card.card_number)}|${normalizeText(card.set_name)}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      combined.push(card);
+    }
+  }
+
+  // Prioritize cards with images & market prices, plus exact card number matches
+  const qLower = normalizeText(q);
+  combined.sort((a, b) => {
+    const aExactNum = normalizeText(a.card_number).includes(qLower) ? 1 : 0;
+    const bExactNum = normalizeText(b.card_number).includes(qLower) ? 1 : 0;
+    if (aExactNum !== bExactNum) return bExactNum - aExactNum;
+
+    const aHasImg = a.image_url ? 1 : 0;
+    const bHasImg = b.image_url ? 1 : 0;
+    if (aHasImg !== bHasImg) return bHasImg - aHasImg;
+
+    return (b.market_price_usd || 0) - (a.market_price_usd || 0);
+  });
+
+  const sliced = combined.slice(0, 200);
+  return NextResponse.json({
+    results: sliced,
+    total: combined.length,
+  });
 }
