@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState, useRef } from "react";
+import React, { useEffect, useState, useRef, useCallback } from "react";
 import {
   Home, Box, Plus, ReceiptText, Wallet, Search, X, ChevronLeft,
   ChevronRight, TrendingUp, Layers, Package, Pencil, Trash2,
@@ -17,7 +17,6 @@ const SOURCES = [
   { id: "COLLECTR", label: "Collectr" },
 ];
 
-// Lengkap dari RAW, PSA 10, CGC 10, BGS 10, hingga PSA 1!
 const DETAIL_GRADES = [
   { id: "RAW", label: "RAW" },
   { id: "PSA 10", label: "PSA 10" },
@@ -81,7 +80,7 @@ function parseDots(v: string) {
   return d ? Number(d) : 0;
 }
 function getPriceForGrade(rawPrice: number, grade: string) {
-  const base = Math.max(50000, Number(rawPrice || 250000));
+  const base = Math.max(10000, Number(rawPrice || 85000));
   if (GRADE_MULTIPLIERS[grade]) return Math.round(base * GRADE_MULTIPLIERS[grade]);
   const g = String(grade || "").toUpperCase();
   if (g.includes("BLACK LABEL") || g.includes("PRISTINE")) return Math.round(base * 5.2);
@@ -117,6 +116,10 @@ export default function TCGVaultApp() {
   const [searchResults, setSearchResults] = useState<any[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
 
+  // Refs to prevent race conditions (stale One Piece / previous query overwriting current results)
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const searchReqIdRef = useRef<number>(0);
+
   // Detail & Market API states
   const [detailCard, setDetailCard] = useState<any>(null);
   const [detailOrigin, setDetailOrigin] = useState<"search" | "collection" | "home">("collection");
@@ -128,7 +131,6 @@ export default function TCGVaultApp() {
   const [marketLoading, setMarketLoading] = useState(false);
   const [zoomedImg, setZoomedImg] = useState<string | null>(null);
 
-  // Simpan posisi scroll agar saat kembali dari detail tidak ngulang dari atas
   const savedScrollYRef = useRef<number>(0);
 
   // Collection filters
@@ -188,6 +190,70 @@ export default function TCGVaultApp() {
     localStorage.setItem("tcgvault_v31_batches", JSON.stringify(batches));
   }, [cards, sales, transactions, batches, hydrated]);
 
+  // Safe, abortable catalog search
+  const runCatalogSearch = useCallback(async (q: string, tcgFilter: string, langFilter: string) => {
+    const clean = q.trim();
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort();
+    }
+    const reqId = ++searchReqIdRef.current;
+
+    if (!clean) {
+      setSearchResults([]);
+      setSearchLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
+    const gameParam =
+      tcgFilter === "Pokémon" ? "POKEMON" :
+      tcgFilter === "One Piece" ? "ONE_PIECE" :
+      tcgFilter === "Yu-Gi-Oh!" ? "YUGIOH" : "ALL";
+
+    setSearchLoading(true);
+    try {
+      const res = await fetch(
+        `/api/catalog/search?q=${encodeURIComponent(clean)}&game=${gameParam}&lang=${langFilter}`,
+        { signal: controller.signal }
+      );
+      const data = await res.json();
+      if (reqId !== searchReqIdRef.current) return;
+      setSearchResults(Array.isArray(data.results) ? data.results : []);
+    } catch (err: any) {
+      if (err?.name === "AbortError") return;
+      if (reqId === searchReqIdRef.current) setSearchResults([]);
+    } finally {
+      if (reqId === searchReqIdRef.current) setSearchLoading(false);
+    }
+  }, []);
+
+  // Debounced auto-search whenever searchQuery, searchTcg, or searchLang changes on search page
+  useEffect(() => {
+    if (page !== "search") return;
+    if (!searchQuery.trim()) {
+      if (searchAbortRef.current) searchAbortRef.current.abort();
+      searchReqIdRef.current++;
+      setSearchResults([]);
+      setSearchLoading(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      runCatalogSearch(searchQuery, searchTcg, searchLang);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [page, searchQuery, searchTcg, searchLang, runCatalogSearch]);
+
+  // Strict client-side guard so Pokémon filter NEVER displays One Piece / Yu-Gi-Oh!
+  const visibleSearchResults = searchResults.filter((c) => {
+    const tcgVal = c.tcg || (c.game === "onepiece" ? "One Piece" : c.game === "yugioh" ? "Yu-Gi-Oh!" : "Pokémon");
+    const langVal = (c.lang || c.language || "EN").toUpperCase();
+    if (searchTcg !== "Semua" && tcgVal !== searchTcg) return false;
+    if (searchLang !== "ALL" && langVal !== searchLang) return false;
+    return true;
+  });
+
   // Fetch Market Data saat buka detail / ganti grade
   useEffect(() => {
     if (page !== "detail" || !detailCard) return;
@@ -195,9 +261,10 @@ export default function TCGVaultApp() {
     async function loadMarket() {
       setMarketLoading(true);
       try {
-        const rawBase = detailCard.rawPrice || detailCard.targetPrice || 250000;
+        const rawBase = detailCard.rawPrice || detailCard.targetPrice || 0;
         const lang = detailCard.lang || detailCard.language || "EN";
-        const url = `/api/market?name=${encodeURIComponent(detailCard.name || "")}&number=${encodeURIComponent(detailCard.number || detailCard.card_number || "")}&grade=${encodeURIComponent(detailGrade)}&lang=${encodeURIComponent(lang)}&rawPrice=${rawBase}`;
+        const setParam = detailCard.set || detailCard.set_name || "";
+        const url = `/api/market?name=${encodeURIComponent(detailCard.name || "")}&set=${encodeURIComponent(setParam)}&number=${encodeURIComponent(detailCard.number || detailCard.card_number || "")}&grade=${encodeURIComponent(detailGrade)}&lang=${encodeURIComponent(lang)}&rawPrice=${rawBase}`;
         const res = await fetch(url);
         const json = await res.json();
         if (!cancelled) setMarketData(json);
@@ -218,6 +285,7 @@ export default function TCGVaultApp() {
     setDetailGrade(initialGrade);
     setDetailSource("ALL");
     setChartRange("3M");
+    setMarketData(null);
     setPage("detail");
     window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }
@@ -234,28 +302,6 @@ export default function TCGVaultApp() {
   function notify(msg: string) {
     setToast(msg);
     setTimeout(() => setToast(""), 2500);
-  }
-
-  async function runCatalogSearch(q: string, tcgFilter = searchTcg, langFilter = searchLang) {
-    const clean = q.trim();
-    if (!clean) {
-      setSearchResults([]);
-      return;
-    }
-    const gameParam =
-      tcgFilter === "Pokémon" ? "POKEMON" :
-      tcgFilter === "One Piece" ? "ONE_PIECE" :
-      tcgFilter === "Yu-Gi-Oh!" ? "YUGIOH" : "ALL";
-    setSearchLoading(true);
-    try {
-      const res = await fetch(`/api/catalog/search?q=${encodeURIComponent(clean)}&game=${gameParam}&lang=${langFilter}`);
-      const data = await res.json();
-      setSearchResults(data.results || []);
-    } catch {
-      setSearchResults([]);
-    } finally {
-      setSearchLoading(false);
-    }
   }
 
   function handlePhotoUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -474,14 +520,12 @@ export default function TCGVaultApp() {
   const totalExp = transactions.filter((t) => t.type === "EXPENSE").reduce((s, t) => s + t.amount, 0);
   const netProfit = totalInc > 0 ? totalInc - totalExp : 0;
 
-  // Platform tersedia sesuai bahasa kartu: EN -> Semua, eBay, Collectr; JP -> Semua, eBay, SNKRDUNK, Collectr
   const isDetailJP = (detailCard?.lang || detailCard?.language || "EN") === "JP";
   const detailSourcesList = isDetailJP
     ? SOURCES
     : SOURCES.filter((s) => s.id !== "SNKRDUNK");
 
-  // Harga median dinamis sesuai platform yang dipilih ("ALL" tetap pakai eBay)
-  const fallbackGradePrice = getPriceForGrade(detailCard?.rawPrice || detailCard?.targetPrice || 250000, detailGrade);
+  const fallbackGradePrice = getPriceForGrade(detailCard?.rawPrice || detailCard?.targetPrice || 85000, detailGrade);
   const activeMarketPrice =
     detailSource === "SNKRDUNK" && isDetailJP && marketData?.platformMedians?.SNKRDUNK
       ? marketData.platformMedians.SNKRDUNK
@@ -494,7 +538,6 @@ export default function TCGVaultApp() {
       ? marketData?.snkrdunkTop3 || []
       : marketData?.ebayTop3 || [];
 
-  // Grafik berdasarkan pilihan 1M (Bulan Ini), 3M (3 Bulan), 1Y (1 Tahun)
   const chartPts = marketData?.chartSeries?.[chartRange] || marketData?.chartPoints || [
     { month: "Jun", price: Math.round(activeMarketPrice * 0.85) },
     { month: "Jul", price: Math.round(activeMarketPrice * 0.89) },
@@ -513,7 +556,6 @@ export default function TCGVaultApp() {
   });
   const polylineStr = svgPoints.map((pt: any) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
 
-  // Last Sold hanya dari platform sold aktual (Collectr tidak masuk daftar sold)
   const filteredMarketHistory =
     detailSource === "COLLECTR"
       ? []
@@ -533,7 +575,7 @@ export default function TCGVaultApp() {
         </div>
       )}
 
-      {/* DESKTOP / LAPTOP TOP NAVBAR */}
+      {/* DESKTOP / LAPTOP TOP NAVBAR (Tanpa search bar di samping logo) */}
       <header className="hidden md:block sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
         <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-6">
           <button onClick={() => { setTab("home"); setPage("home"); }} className="flex items-center gap-2.5 shrink-0">
@@ -545,24 +587,6 @@ export default function TCGVaultApp() {
               <span className="text-lg font-black tracking-wider text-emerald-500">VAULT</span>
             </div>
           </button>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              setPage("search");
-              runCatalogSearch(searchQuery);
-            }}
-            className="flex-1 max-w-md relative"
-          >
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-2.5" />
-            <input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onFocus={() => { if (page !== "search") setPage("search"); }}
-              placeholder="Cari Pokémon (EN/JP), One Piece, Yu-Gi-Oh! atau nomor (199/165)..."
-              className="w-full bg-slate-100 border border-slate-200 focus:bg-white focus:border-blue-500 rounded-full pl-10 pr-4 py-2 text-xs outline-none transition"
-            />
-          </form>
 
           <nav className="flex items-center gap-1.5">
             {[
@@ -584,6 +608,13 @@ export default function TCGVaultApp() {
                 </button>
               );
             })}
+            <button
+              onClick={() => setPage("search")}
+              className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition ${page === "search" ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"}`}
+            >
+              <Search className="w-4 h-4" />
+              <span>Cari Kartu</span>
+            </button>
             <button
               onClick={() => openAddModal(null, null, "RAW", false)}
               className="ml-2 flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-sm transition"
@@ -647,9 +678,8 @@ export default function TCGVaultApp() {
                   </p>
                   <button
                     onClick={() => {
-                      setPage("search");
                       setSearchQuery("Pikachu");
-                      runCatalogSearch("Pikachu");
+                      setPage("search");
                     }}
                     className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold px-5 py-2.5 rounded-full transition"
                   >
@@ -717,18 +747,15 @@ export default function TCGVaultApp() {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    runCatalogSearch(searchQuery);
+                    runCatalogSearch(searchQuery, searchTcg, searchLang);
                   }}
                   className="relative flex-1"
                 >
                   <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3 md:top-2.5" />
                   <input
                     value={searchQuery}
-                    onChange={(e) => {
-                      setSearchQuery(e.target.value);
-                      runCatalogSearch(e.target.value);
-                    }}
-                    placeholder="Cari nama, kartu Jepang (ピカチュウ), atau nomor (199, OP05-119)..."
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Cari nama, kartu Jepang (Charizard / ピカチュウ), atau nomor (199, OP05-119)..."
                     className="w-full bg-slate-100 border border-slate-200 rounded-full pl-10 pr-10 py-2.5 md:py-2 text-base md:text-sm outline-none focus:bg-white focus:border-blue-500"
                   />
                   {searchQuery && (
@@ -750,10 +777,7 @@ export default function TCGVaultApp() {
                   {["Semua", "Pokémon", "One Piece", "Yu-Gi-Oh!"].map((cat) => (
                     <button
                       key={cat}
-                      onClick={() => {
-                        setSearchTcg(cat);
-                        if (searchQuery.trim()) runCatalogSearch(searchQuery, cat, searchLang);
-                      }}
+                      onClick={() => setSearchTcg(cat)}
                       className={`shrink-0 px-3 py-1 rounded-full text-xs font-semibold border ${searchTcg === cat ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-600 border-slate-200"}`}
                     >
                       {cat}
@@ -769,10 +793,7 @@ export default function TCGVaultApp() {
                   ].map((lg) => (
                     <button
                       key={lg.id}
-                      onClick={() => {
-                        setSearchLang(lg.id);
-                        if (searchQuery.trim()) runCatalogSearch(searchQuery, searchTcg, lg.id);
-                      }}
+                      onClick={() => setSearchLang(lg.id)}
                       className={`shrink-0 px-3 py-1 rounded-full text-xs font-semibold border ${searchLang === lg.id ? "bg-blue-600 text-white border-blue-600" : "bg-white text-slate-600 border-slate-200"}`}
                     >
                       {lg.label}
@@ -785,13 +806,10 @@ export default function TCGVaultApp() {
             <div className="p-4 md:p-6 space-y-3">
               {!searchQuery.trim() && (
                 <div className="flex flex-wrap gap-2 pt-2">
-                  {["Pikachu", "ピカチュウ", "Charizard 199", "199/165", "Umbreon", "Luffy", "OP05-119", "Blue-Eyes"].map((kw) => (
+                  {["Pikachu", "Charizard", "Psyduck", "ピカチュウ", "199/165", "Umbreon", "Luffy", "OP05-119", "Blue-Eyes"].map((kw) => (
                     <button
                       key={kw}
-                      onClick={() => {
-                        setSearchQuery(kw);
-                        runCatalogSearch(kw);
-                      }}
+                      onClick={() => setSearchQuery(kw)}
                       className="bg-white border border-slate-200 hover:border-blue-400 text-xs font-semibold px-3.5 py-2 rounded-full transition"
                     >
                       🔍 {kw}
@@ -809,13 +827,13 @@ export default function TCGVaultApp() {
 
               {!searchLoading && searchQuery.trim() && (
                 <p className="text-xs font-semibold text-slate-500">
-                  Menampilkan {searchResults.length} hasil untuk &ldquo;{searchQuery.trim()}&rdquo;
+                  Menampilkan {visibleSearchResults.length} hasil untuk &ldquo;{searchQuery.trim()}&rdquo;
                 </p>
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                 {!searchLoading &&
-                  searchResults.map((c) => {
+                  visibleSearchResults.map((c) => {
                     const imgSrc = c.imageUrl || c.image_url || "";
                     const langTag = c.lang || c.language || "EN";
                     const setLabel = c.set || c.set_name || "-";
@@ -880,7 +898,7 @@ export default function TCGVaultApp() {
             </div>
 
             <div className="p-4 md:p-6 grid grid-cols-1 lg:grid-cols-12 gap-5">
-              {/* Kolom Kiri (Info Kartu + Zoom Foto + Grade Selector PSA 10..1) */}
+              {/* Kolom Kiri */}
               <div className="lg:col-span-5 space-y-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 flex gap-4 items-center">
                   <button
@@ -928,8 +946,11 @@ export default function TCGVaultApp() {
                   <p className="text-[11px] font-bold uppercase text-slate-500">Pilih Kondisi / Grade (RAW vs Slab PSA 10 → PSA 1)</p>
                   <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
                     {DETAIL_GRADES.map((g) => {
-                      const rawBase = detailCard.rawPrice || detailCard.targetPrice || 250000;
-                      const estPrice = detailGrade === g.id && marketData?.marketPriceIdr ? activeMarketPrice : getPriceForGrade(rawBase, g.id);
+                      const rawBase = marketData?.gradePrices?.RAW || detailCard.rawPrice || detailCard.targetPrice || 85000;
+                      const estPrice =
+                        detailGrade === g.id && marketData?.marketPriceIdr
+                          ? activeMarketPrice
+                          : marketData?.gradePrices?.[g.id] || getPriceForGrade(rawBase, g.id);
                       return (
                         <button
                           key={g.id}
@@ -945,9 +966,8 @@ export default function TCGVaultApp() {
                 </div>
               </div>
 
-              {/* Kolom Kanan (Median Dinamis + Grafik 1M/3M/1Y + Filter Platform EN/JP + Last Sold Aktual) */}
+              {/* Kolom Kanan */}
               <div className="lg:col-span-7 space-y-4">
-                {/* Ringkasan Median Dinamis */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -960,9 +980,21 @@ export default function TCGVaultApp() {
                         {marketLoading ? "Menghitung..." : formatIDR(activeMarketPrice)}
                       </div>
                     </div>
-                    <span className="text-[11px] text-slate-400">
-                      {marketData?.isLiveEbay ? "✓ Data eBay Live" : "Estimasi Pasar"}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-slate-400">
+                        {marketData?.isLiveEbay ? "✓ Data eBay Aktual" : "Estimasi Pasar"}
+                      </span>
+                      {marketData?.ebaySearchUrl && (
+                        <a
+                          href={marketData.ebaySearchUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[11px] font-bold text-blue-600 hover:underline flex items-center gap-0.5"
+                        >
+                          Cek eBay <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                    </div>
                   </div>
 
                   {detailSource !== "COLLECTR" && activeTop3.length > 0 && (
@@ -986,7 +1018,7 @@ export default function TCGVaultApp() {
                   )}
                 </div>
 
-                {/* Grafik Tren Harga (Pilihan: Bulan Ini / 3 Bulan / 1 Tahun) */}
+                {/* Grafik Tren Harga (1M / 3M / 1Y) */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-4">
                   <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
                     <div>
@@ -1032,7 +1064,7 @@ export default function TCGVaultApp() {
                   </div>
                 </div>
 
-                {/* Filter Sumber: EN (Semua, eBay, Collectr) | JP (Semua, eBay, SNKRDUNK, Collectr) */}
+                {/* Filter Sumber + Last Sold Aktual */}
                 <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
@@ -1072,8 +1104,18 @@ export default function TCGVaultApp() {
                         </p>
                       </div>
                     ) : filteredMarketHistory.length === 0 ? (
-                      <div className="p-6 text-center text-xs text-slate-500">
-                        Belum ada data transaksi sold untuk filter ini.
+                      <div className="p-6 text-center text-xs text-slate-500 space-y-2">
+                        <p>Belum ada data transaksi sold live yang cocok untuk grade {detailGrade}.</p>
+                        {marketData?.ebaySearchUrl && (
+                          <a
+                            href={marketData.ebaySearchUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-blue-600 font-bold hover:underline"
+                          >
+                            Lihat langsung di eBay Sold <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
                       </div>
                     ) : (
                       filteredMarketHistory.map((h: any, idx: number) => (
@@ -1372,7 +1414,7 @@ export default function TCGVaultApp() {
         )}
       </main>
 
-      {/* MOBILE BOTTOM NAVIGATION — FIXED STAY DI BAWAH SAAT SCROLL */}
+      {/* MOBILE BOTTOM NAVIGATION */}
       {page !== "detail" && (
         <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur border-t border-slate-200 px-2 pt-2 pb-4 grid grid-cols-5 items-end z-30 shadow-[0_-4px_20px_rgba(0,0,0,0.06)]">
           <button onClick={() => { setTab("home"); setPage("home"); }} className={`flex flex-col items-center gap-1 py-1 ${tab === "home" ? "text-blue-600 font-semibold" : "text-slate-400"}`}>
@@ -1424,7 +1466,7 @@ export default function TCGVaultApp() {
         </div>
       )}
 
-      {/* MODAL TAMBAH / EDIT (DENGAN UPLOAD FOTO & URL FOTO) */}
+      {/* MODAL TAMBAH / EDIT */}
       {showAddModal && (
         <div className="fixed inset-0 z-40 bg-slate-900/50 flex items-end sm:items-center justify-center sm:p-4">
           <div className="w-full max-w-md max-h-[90vh] bg-white rounded-t-3xl sm:rounded-3xl p-5 overflow-y-auto shadow-2xl">
@@ -1500,7 +1542,6 @@ export default function TCGVaultApp() {
                 </div>
               </div>
 
-              {/* OPSI UPLOAD FOTO & URL FOTO */}
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
