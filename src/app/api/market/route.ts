@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
 
 export const dynamic = "force-dynamic";
 
 const USD_TO_IDR = 16200;
+const CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 jam
+
 const GRADED_REGEX =
   /\b(psa\s*\d|bgs\s*\d|cgc\s*\d|sgc\s*\d|ars\s*\d|ace\s*\d|tag\s*\d|graded|slab|beckett|gem\s*mint\s*10)\b/i;
 const JUNK_LOT_REGEX =
@@ -35,7 +38,17 @@ interface HistoryItem {
   time: string;
   sortTs: number;
   url: string;
+  imageUrl?: string;
   isLive?: boolean;
+}
+
+function getSupabase() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !key) return null;
+  return createClient(url, key, { auth: { persistSession: false } });
 }
 
 function medianOfThree(values: number[]): number {
@@ -72,7 +85,7 @@ function buildEbayQuery(
   lang: string
 ): string {
   const cleanNum = cleanNumber(number);
-  const parts: string[] = [name.trim()];
+  const parts: string[] = [name.replace(/\(secret\)/gi, "").trim()];
   if (cleanNum) parts.push(cleanNum);
   if (lang === "JP") parts.push("Japanese");
 
@@ -95,28 +108,145 @@ function stripHtml(str: string): string {
     .trim();
 }
 
+function matchesGradeAndLang(
+  title: string,
+  targetGrade: string,
+  lang: string
+): boolean {
+  if (!title || title.toLowerCase().includes("shop on ebay")) return false;
+  if (JUNK_LOT_REGEX.test(title)) return false;
+
+  const isRawTarget = !targetGrade || targetGrade.toUpperCase() === "RAW";
+  const titleIsGraded = GRADED_REGEX.test(title);
+
+  if (isRawTarget && titleIsGraded) return false;
+  if (
+    !isRawTarget &&
+    !title.toLowerCase().includes(targetGrade.toLowerCase())
+  ) {
+    return false;
+  }
+  if (lang === "EN" && /\b(japanese|jpn|jp)\b/i.test(title)) return false;
+  return true;
+}
+
+// 1. 130point.com — returns actual eBay sold listings WITH thumbnail photos & direct /itm/ links
+async function fetch130PointSold(
+  name: string,
+  number: string,
+  grade: string,
+  lang: string
+): Promise<HistoryItem[]> {
+  try {
+    const cleanNum = cleanNumber(number);
+    const shortNum = cleanNum.split("/")[0];
+    const qParts = [
+      name.replace(/\(secret\)/gi, "").trim(),
+      shortNum || cleanNum,
+      lang === "JP" ? "Japanese" : "",
+      grade.toUpperCase() !== "RAW" ? grade : "",
+    ].filter(Boolean);
+    const query = qParts.join(" ").trim();
+
+    const body = new URLSearchParams({
+      query,
+      type: "2",
+      subcat: "-1",
+      tab_id: "1",
+      tz: "Asia/Jakarta",
+      sort: "EndTimeSoonest",
+    });
+
+    const res = await fetch("https://back.130point.com/sales/", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        Origin: "https://130point.com",
+        Referer: "https://130point.com/sales/",
+      },
+      body: body.toString(),
+      signal: AbortSignal.timeout(6000),
+    });
+
+    if (!res.ok) return [];
+    const html = await res.text();
+    const rows = [...html.matchAll(/<tr[^>]*id=["']dRow["'][^>]*>([\s\S]*?)<\/tr>/gi)];
+    const sales: HistoryItem[] = [];
+    const isRawTarget = !grade || grade.toUpperCase() === "RAW";
+
+    for (let i = 0; i < rows.length && sales.length < 15; i++) {
+      const row = rows[i][1];
+      const linkM = row.match(/href=["'](https?:\/\/(?:www\.)?ebay\.com\/itm\/[^"'?]+)/i);
+      const titleM =
+        row.match(/<span[^>]*id=["']titleText["'][^>]*>([\s\S]*?)<\/span>/i) ||
+        row.match(/<a[^>]*href=["']https?:\/\/(?:www\.)?ebay\.com\/itm\/[^"']+["'][^>]*>([\s\S]*?)<\/a>/i);
+      const imgM = row.match(/<img[^>]*src=["'](https?:\/\/[^"']+)["']/i);
+      const priceM =
+        row.match(/data-price=["']([0-9.]+)["']/i) ||
+        row.match(/\$([0-9,]+\.[0-9]{2})/);
+      const dateM =
+        row.match(/<span[^>]*id=["']dateText["'][^>]*>([\s\S]*?)<\/span>/i) ||
+        row.match(/([A-Z][a-z]{2}\s+\d{1,2}\s+\d{4})/);
+
+      if (!linkM || !priceM) continue;
+      const title = titleM ? stripHtml(titleM[1]) : query;
+      if (!matchesGradeAndLang(title, grade, lang)) continue;
+
+      const priceUsd = Number(priceM[1].replace(/,/g, ""));
+      if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
+
+      let ts = Date.now() - sales.length * 86400000;
+      let dateStr = new Date(ts).toISOString().slice(0, 10);
+      if (dateM) {
+        const cleaned = stripHtml(dateM[1]).replace(/^[A-Za-z]+,\s*/, "");
+        const parsed = new Date(cleaned);
+        if (!Number.isNaN(parsed.getTime())) {
+          ts = parsed.getTime();
+          dateStr = parsed.toISOString().slice(0, 10);
+        }
+      }
+
+      const thumb = imgM?.[1] || "";
+      sales.push({
+        id: `130pt-${i}-${linkM[1].slice(-8)}`,
+        source: "EBAY",
+        title,
+        price: Math.round(priceUsd * USD_TO_IDR),
+        grade: isRawTarget ? "RAW" : grade,
+        date: dateStr,
+        time: "eBay Sold",
+        sortTs: ts,
+        url: linkM[1],
+        imageUrl: thumb.includes("ebayimg.com") ? thumb : "",
+        isLive: true,
+      });
+    }
+
+    return sales;
+  } catch {
+    return [];
+  }
+}
+
+// 2. PriceCharting — accurate grade prices + completed auctions fallback
 function extractDirectItemUrl(
   trAttrs: string,
   rowBody: string,
   fallbackSearchUrl: string
 ): string {
-  // 1. Direct eBay /itm/ URL inside row HTML
   const directEbay = rowBody.match(
-    /href=["'](https?:\/\/(?:www\.)?ebay\.com\/itm\/[^"'?#]+(?:\?[^"']*)?)["']/i
+    /href=["'](https?:\/\/(?:www\.)?ebay\.com\/itm\/[^"'?#]+)/i
   );
-  if (directEbay) return directEbay[1].split("?")[0];
+  if (directEbay) return directEbay[1];
 
-  // 2. PriceCharting <tr id="ebay-123456789012"> or data-id -> exact eBay item URL
   const trEbayId =
     trAttrs.match(/id=["']ebay-(\d{8,15})["']/i) ||
     rowBody.match(/ebay-(\d{8,15})/i) ||
-    rowBody.match(/\/itm\/(\d{8,15})/i) ||
-    rowBody.match(/[?&]id=(\d{8,15})/i);
-  if (trEbayId) {
-    return `https://www.ebay.com/itm/${trEbayId[1]}`;
-  }
+    rowBody.match(/\/itm\/(\d{8,15})/i);
+  if (trEbayId) return `https://www.ebay.com/itm/${trEbayId[1]}`;
 
-  // 3. Any href inside <td class="title"> (PriceCharting redirect or offer link)
   const titleHref = rowBody.match(
     /<td[^>]*class=["'][^"']*title[^"']*["'][^>]*>[\s\S]*?href=["']([^"']+)["']/i
   );
@@ -125,13 +255,13 @@ function extractDirectItemUrl(
     if (rawHref.startsWith("http")) return rawHref;
     if (rawHref.startsWith("/")) return `https://www.pricecharting.com${rawHref}`;
   }
-
   return fallbackSearchUrl;
 }
 
 function parsePriceChartingTable(
   tableHtml: string,
   targetGrade: string,
+  lang: string,
   fallbackName: string,
   fallbackSearchUrl: string
 ): HistoryItem[] {
@@ -139,39 +269,17 @@ function parsePriceChartingTable(
   const sales: HistoryItem[] = [];
   const isRawTarget = !targetGrade || targetGrade.toUpperCase() === "RAW";
 
-  for (let i = 0; i < rowMatches.length && sales.length < 20; i++) {
+  for (let i = 0; i < rowMatches.length && sales.length < 15; i++) {
     const trAttrs = rowMatches[i][1] || "";
     const rowBody = rowMatches[i][2] || "";
 
-    // Date can be YYYY-MM-DD or MMM DD, YYYY
     const isoDateM = rowBody.match(/(\d{4}-\d{2}-\d{2})/);
-    const textDateM = rowBody.match(
-      /<td[^>]*class=["'][^"']*date[^"']*["'][^>]*>([\s\S]*?)<\/td>/i
-    );
     const priceM =
       rowBody.match(
         /<td[^>]*class=["'][^"']*numeric[^"']*["'][^>]*>[\s\S]*?\$([0-9,]+(?:\.[0-9]{2})?)/i
       ) || rowBody.match(/\$([0-9,]+\.[0-9]{2})/);
 
-    if (!priceM) continue;
-
-    let dateStr = "";
-    let ts = Date.now() - sales.length * 86400000;
-    if (isoDateM) {
-      dateStr = isoDateM[1];
-      const parsed = new Date(dateStr);
-      if (!Number.isNaN(parsed.getTime())) ts = parsed.getTime();
-    } else if (textDateM) {
-      const cleanedDate = stripHtml(textDateM[1]);
-      const parsed = new Date(cleanedDate);
-      if (!Number.isNaN(parsed.getTime())) {
-        ts = parsed.getTime();
-        dateStr = parsed.toISOString().slice(0, 10);
-      } else {
-        dateStr = cleanedDate;
-      }
-    }
-    if (!dateStr) continue;
+    if (!isoDateM || !priceM) continue;
 
     const titleM = rowBody.match(
       /<td[^>]*class=["'][^"']*title[^"']*["'][^>]*>([\s\S]*?)<\/td>/i
@@ -181,31 +289,28 @@ function parsePriceChartingTable(
 
     const priceUsd = Number(priceM[1].replace(/,/g, ""));
     if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
-
-    // Filter out obvious mismatches
     if (JUNK_LOT_REGEX.test(title)) continue;
     if (isRawTarget && GRADED_REGEX.test(title)) continue;
 
     const itemUrl = extractDirectItemUrl(trAttrs, rowBody, fallbackSearchUrl);
+    const ts = new Date(isoDateM[1]).getTime() || Date.now();
 
     sales.push({
-      id: `pc-ebay-${i}-${dateStr}-${Math.round(priceUsd * 100)}`,
+      id: `pc-ebay-${i}-${isoDateM[1]}-${Math.round(priceUsd * 100)}`,
       source: "EBAY",
       title,
       price: Math.round(priceUsd * USD_TO_IDR),
       grade: isRawTarget ? "RAW" : targetGrade,
-      date: dateStr,
+      date: isoDateM[1],
       time: "eBay Sold",
       sortTs: ts,
       url: itemUrl,
       isLive: true,
     });
   }
-
   return sales;
 }
 
-// Fetch actual eBay sold listings directly from PriceCharting's completed-auctions tabs
 async function fetchPriceChartingSold(
   name: string,
   number: string,
@@ -248,7 +353,10 @@ async function fetchPriceChartingSold(
     const sHtml = await sRes.text();
 
     let productHtml = sHtml;
-    if (!sHtml.includes('id="used_price"') && !sHtml.includes("completed-auctions")) {
+    if (
+      !sHtml.includes('id="used_price"') &&
+      !sHtml.includes("completed-auctions")
+    ) {
       const linkMatch =
         sHtml.match(/href="(https:\/\/www\.pricecharting\.com\/game\/[^"]+)"/i) ||
         sHtml.match(/href="(\/game\/[^"]+)"/i);
@@ -265,7 +373,6 @@ async function fetchPriceChartingSold(
       productHtml = await pRes.text();
     }
 
-    // Parse PriceCharting grade prices
     const gradePrices: Record<string, number> = {};
     const extractPrice = (id: string) => {
       const m = productHtml.match(
@@ -292,7 +399,6 @@ async function fetchPriceChartingSold(
     if (bgs10 > 0) gradePrices["BGS 10"] = bgs10;
     if (cgc10 > 0) gradePrices["CGC 10"] = cgc10;
 
-    // Pick matching completed-auctions container class on PriceCharting
     const tabClassMap: Record<string, string[]> = {
       RAW: ["completed-auctions-used"],
       "PSA 10": ["completed-auctions-manual-only"],
@@ -301,7 +407,10 @@ async function fetchPriceChartingSold(
       "PSA 8": ["completed-auctions-new"],
       "PSA 7": ["completed-auctions-cib", "completed-auctions-complete"],
       "BGS 10": ["completed-auctions-bgs-10", "completed-auctions-manual-only"],
-      "CGC 10": ["completed-auctions-condition-17", "completed-auctions-manual-only"],
+      "CGC 10": [
+        "completed-auctions-condition-17",
+        "completed-auctions-manual-only",
+      ],
     };
 
     const candidateClasses = tabClassMap[grade] || ["completed-auctions-used"];
@@ -311,13 +420,13 @@ async function fetchPriceChartingSold(
     for (const cls of candidateClasses) {
       const idx = productHtml.indexOf(cls);
       if (idx === -1) continue;
-      // Slice from the tab class to the closing </table> (allow up to 120KB for large tables)
       const slice = productHtml.slice(idx, idx + 120000);
       const endTable = slice.indexOf("</table>");
       const tableChunk = endTable !== -1 ? slice.slice(0, endTable + 8) : slice;
       const parsed = parsePriceChartingTable(
         tableChunk,
         grade,
+        lang,
         fallbackTitle,
         fallbackSearchUrl
       );
@@ -327,27 +436,13 @@ async function fetchPriceChartingSold(
       }
     }
 
-    // Fallback: if specific tab had no rows, scan completed-auctions-used for RAW or any ebay- rows matching grade
-    if (sales.length === 0) {
-      const anyTableMatch = productHtml.match(
-        /id=["']completed-auctions["'][\s\S]{0,120000}/i
-      );
-      if (anyTableMatch) {
-        sales = parsePriceChartingTable(
-          anyTableMatch[0],
-          grade,
-          fallbackTitle,
-          fallbackSearchUrl
-        );
-      }
-    }
-
     return { sales, gradePrices };
   } catch {
     return empty;
   }
 }
 
+// 3. Direct eBay Sold HTML — extracts thumbnail + direct /itm/ URL
 async function fetchLiveEbaySold(
   query: string,
   targetGrade: string,
@@ -383,6 +478,9 @@ async function fetchLiveEbaySold(
       const titleMatch = block.match(
         /<div[^>]*class="s-item__title"[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/i
       );
+      const imgMatch = block.match(
+        /<img[^>]*src="(https:\/\/i\.ebayimg\.com\/[^"]+)"/i
+      );
       const priceMatch = block.match(
         /<span[^>]*class="s-item__price"[^>]*>[\s\S]*?\$([0-9,]+\.[0-9]{2})/i
       );
@@ -395,18 +493,7 @@ async function fetchLiveEbaySold(
       const priceUsd = Number(priceMatch[1].replace(/,/g, ""));
 
       if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
-      if (!titleVal || titleVal.toLowerCase().includes("shop on ebay")) continue;
-      if (JUNK_LOT_REGEX.test(titleVal)) continue;
-
-      const titleIsGraded = GRADED_REGEX.test(titleVal);
-      if (isRawTarget && titleIsGraded) continue;
-      if (
-        !isRawTarget &&
-        !titleVal.toLowerCase().includes(targetGrade.toLowerCase())
-      ) {
-        continue;
-      }
-      if (lang === "EN" && /\b(japanese|jpn|jp)\b/i.test(titleVal)) continue;
+      if (!matchesGradeAndLang(titleVal, targetGrade, lang)) continue;
 
       let ts = now - sales.length * 86400000 * 2;
       if (dateMatch?.[1]) {
@@ -425,6 +512,7 @@ async function fetchLiveEbaySold(
         time: "eBay Sold",
         sortTs: ts,
         url: itemUrl,
+        imageUrl: imgMatch?.[1] || "",
         isLive: true,
       });
     }
@@ -475,27 +563,65 @@ export async function GET(req: NextRequest) {
   const lang =
     (searchParams.get("lang") || "EN").toUpperCase() === "JP" ? "JP" : "EN";
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
+  const forceRefresh = searchParams.get("refresh") === "1";
+
+  const cacheKey = `${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  const supabase = getSupabase();
+
+  // Check Supabase 12h cache first (gracefully ignored if market_cache table doesn't exist yet)
+  if (supabase && !forceRefresh) {
+    try {
+      const { data: cachedRow } = await supabase
+        .from("market_cache")
+        .select("payload, updated_at")
+        .eq("cache_key", cacheKey)
+        .maybeSingle();
+
+      if (cachedRow?.payload && cachedRow?.updated_at) {
+        const ageMs = Date.now() - new Date(cachedRow.updated_at).getTime();
+        if (ageMs < CACHE_TTL_MS) {
+          return NextResponse.json({
+            ...cachedRow.payload,
+            fromCache: true,
+            cachedAt: cachedRow.updated_at,
+          });
+        }
+      }
+    } catch {
+      // ignore if table not created yet
+    }
+  }
 
   const query = buildEbayQuery(name || "Pokemon Card", number, grade, lang);
   const ebaySearchUrl = `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(
     query
   )}&LH_Sold=1&LH_Complete=1&_sop=13`;
-  const seed = hashSeed(`${name}|${number}|${lang}|${grade}`);
+  const seed = hashSeed(cacheKey);
 
-  const [pcResult, directEbay] = await Promise.all([
+  // Run 130point (with thumbnails), PriceCharting (grade table + sold), and direct eBay in parallel
+  const [sales130, pcResult, directEbay] = await Promise.all([
+    fetch130PointSold(name, number, grade, lang),
     fetchPriceChartingSold(name, number, setName, grade, lang, ebaySearchUrl),
     fetchLiveEbaySold(query, grade, lang),
   ]);
 
-  const seenKeys = new Set<string>();
-  const liveEbay: HistoryItem[] = [];
-  for (const item of [...pcResult.sales, ...directEbay]) {
-    const k = `${item.url}|${item.date}|${item.price}`;
-    if (seenKeys.has(k)) continue;
-    seenKeys.add(k);
-    liveEbay.push(item);
+  // Deduplicate & merge — prioritize items that have thumbnail photos (130point & direct eBay)
+  const byUrl = new Map<string, HistoryItem>();
+  for (const item of [...sales130, ...directEbay, ...pcResult.sales]) {
+    const key = item.url.includes("/itm/")
+      ? item.url.split("?")[0]
+      : `${item.url}|${item.date}|${item.price}`;
+    const existing = byUrl.get(key);
+    if (!existing) {
+      byUrl.set(key, item);
+    } else if (!existing.imageUrl && item.imageUrl) {
+      byUrl.set(key, { ...existing, imageUrl: item.imageUrl });
+    }
   }
-  liveEbay.sort((a, b) => b.sortTs - a.sortTs);
+
+  const liveEbay = Array.from(byUrl.values()).sort(
+    (a, b) => b.sortTs - a.sortTs
+  );
 
   const mult = GRADE_MULTIPLIERS[grade] || 1;
   const pcAnchorForGrade = pcResult.gradePrices[grade] || 0;
@@ -541,7 +667,6 @@ export async function GET(req: NextRequest) {
       ? medianOfThree(snkrdunkHistory.map((h) => h.price))
       : 0;
 
-  // Collectr is market index only (NOT in Last Sold list)
   const collectrMarketIdr = Math.round(
     ebayMedianIdr * (0.98 + seededRand(seed, 88) * 0.04)
   );
@@ -552,7 +677,7 @@ export async function GET(req: NextRequest) {
 
   const chartSeries = buildChartSeries(ebayMedianIdr, seed);
 
-  return NextResponse.json({
+  const payload = {
     query,
     lang,
     grade,
@@ -572,5 +697,27 @@ export async function GET(req: NextRequest) {
     chartSeries,
     history,
     ebaySearchUrl,
-  });
+    fromCache: false,
+  };
+
+  // Save to Supabase cache (only when we got real live data or real PriceCharting grade prices)
+  if (
+    supabase &&
+    (liveEbay.length > 0 || Object.keys(pcResult.gradePrices).length > 0)
+  ) {
+    try {
+      await supabase.from("market_cache").upsert(
+        {
+          cache_key: cacheKey,
+          payload,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "cache_key" }
+      );
+    } catch {
+      // ignore if table not created yet
+    }
+  }
+
+  return NextResponse.json(payload);
 }

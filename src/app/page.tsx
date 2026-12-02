@@ -4,7 +4,7 @@ import React, { useEffect, useState, useRef, useCallback } from "react";
 import {
   Home, Box, Plus, ReceiptText, Wallet, Search, X, ChevronLeft,
   ChevronRight, TrendingUp, Layers, Package, Pencil, Trash2,
-  Download, Lock, ExternalLink, Loader2, Upload, Image as ImageIcon, ZoomIn
+  Download, Lock, ExternalLink, Loader2, Upload, Image as ImageIcon, ZoomIn, RefreshCw
 } from "lucide-react";
 
 const TODAY = new Date().toISOString().slice(0, 10);
@@ -129,6 +129,7 @@ export default function TCGVaultApp() {
   const [chartRange, setChartRange] = useState<"1M" | "3M" | "1Y">("3M");
   const [marketData, setMarketData] = useState<any>(null);
   const [marketLoading, setMarketLoading] = useState(false);
+  const [marketRefreshTick, setMarketRefreshTick] = useState(0);
   const [zoomedImg, setZoomedImg] = useState<string | null>(null);
 
   const savedScrollYRef = useRef<number>(0);
@@ -264,19 +265,21 @@ export default function TCGVaultApp() {
         const rawBase = detailCard.rawPrice || detailCard.targetPrice || 0;
         const lang = detailCard.lang || detailCard.language || "EN";
         const setParam = detailCard.set || detailCard.set_name || "";
-        const url = `/api/market?name=${encodeURIComponent(detailCard.name || "")}&set=${encodeURIComponent(setParam)}&number=${encodeURIComponent(detailCard.number || detailCard.card_number || "")}&grade=${encodeURIComponent(detailGrade)}&lang=${encodeURIComponent(lang)}&rawPrice=${rawBase}`;
+        const refreshParam = marketRefreshTick > 0 ? "&refresh=1" : "";
+        const url = `/api/market?name=${encodeURIComponent(detailCard.name || "")}&set=${encodeURIComponent(setParam)}&number=${encodeURIComponent(detailCard.number || detailCard.card_number || "")}&grade=${encodeURIComponent(detailGrade)}&lang=${encodeURIComponent(lang)}&rawPrice=${rawBase}${refreshParam}`;
         const res = await fetch(url);
         const json = await res.json();
         if (!cancelled) setMarketData(json);
       } catch {
         if (!cancelled) setMarketData(null);
+    setMarketRefreshTick(0);
       } finally {
         if (!cancelled) setMarketLoading(false);
       }
     }
     loadMarket();
     return () => { cancelled = true; };
-  }, [page, detailCard, detailGrade]);
+  }, [page, detailCard, detailGrade, marketRefreshTick]);
 
   function openDetail(card: any, origin: "search" | "collection" | "home", initialGrade = "RAW") {
     savedScrollYRef.current = window.scrollY;
@@ -286,6 +289,7 @@ export default function TCGVaultApp() {
     setDetailSource("ALL");
     setChartRange("3M");
     setMarketData(null);
+    setMarketRefreshTick(0);
     setPage("detail");
     window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }
@@ -982,8 +986,21 @@ export default function TCGVaultApp() {
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-[11px] text-slate-400">
-                        {marketData?.isLiveEbay ? "✓ Data eBay Aktual" : "Estimasi Pasar"}
+                        {marketData?.isLiveEbay
+                          ? marketData?.fromCache
+                            ? "✓ eBay Aktual (Cache)"
+                            : "✓ eBay Aktual (Live)"
+                          : "Estimasi Pasar"}
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => setMarketRefreshTick((t) => t + 1)}
+                        disabled={marketLoading}
+                        title="Tarik ulang data terbaru dari eBay"
+                        className="p-1 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-blue-600 transition disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${marketLoading ? "animate-spin" : ""}`} />
+                      </button>
                       {marketData?.ebaySearchUrl && (
                         <a
                           href={marketData.ebaySearchUrl}
@@ -1119,25 +1136,44 @@ export default function TCGVaultApp() {
                       </div>
                     ) : (
                       filteredMarketHistory.map((h: any, idx: number) => (
-                        <a
+                        <div
                           key={idx}
-                          href={h.url}
-                          target="_blank"
-                          rel="noreferrer"
                           className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50 transition"
                         >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 mb-0.5">
-                              <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${getSourceBadge(h.source)}`}>{h.source}</span>
-                              <span className="text-[10px] text-slate-400">{h.date} · {h.time}</span>
+                          {h.imageUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setZoomedImg(h.imageUrl)}
+                              title="Klik untuk perbesar foto listing eBay"
+                              className="w-11 h-14 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 cursor-zoom-in"
+                            >
+                              <img
+                                src={h.imageUrl}
+                                alt={h.title}
+                                loading="lazy"
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                          )}
+                          <a
+                            href={h.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="min-w-0 flex-1 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 mb-0.5">
+                                <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${getSourceBadge(h.source)}`}>{h.source}</span>
+                                <span className="text-[10px] text-slate-400">{h.date} · {h.time}</span>
+                              </div>
+                              <p className="text-xs font-medium text-blue-600 truncate flex items-center gap-1">
+                                <span className="truncate">{h.title}</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </p>
                             </div>
-                            <p className="text-xs font-medium text-blue-600 truncate flex items-center gap-1">
-                              <span className="truncate">{h.title}</span>
-                              <ExternalLink className="w-3 h-3 shrink-0" />
-                            </p>
-                          </div>
-                          <span className="text-xs font-extrabold text-slate-900 whitespace-nowrap">{formatIDR(h.price)}</span>
-                        </a>
+                            <span className="text-xs font-extrabold text-slate-900 whitespace-nowrap">{formatIDR(h.price)}</span>
+                          </a>
+                        </div>
                       ))
                     )}
                   </div>
