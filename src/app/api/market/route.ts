@@ -613,7 +613,7 @@ async function fetchRealSnkrdunkData(
   const kwEn = [englishBaseName, cleanNum || shortNum].filter(Boolean).join(" ").trim();
   const kwJp = [rawJpName, cleanNum || shortNum].filter(Boolean).join(" ").trim();
   const defaultSearchUrl = `https://snkrdunk.com/en/search/result?keyword=${encodeURIComponent(
-    kwJp || kwEn
+    kwEn || kwJp
   )}`;
 
   const reqHeaders = {
@@ -624,11 +624,12 @@ async function fetchRealSnkrdunkData(
     Referer: "https://snkrdunk.com/en/",
   };
 
-  // Step A: Find the exact SNKRDUNK apparel ID (from SNKRDUNK API/HTML or SerpApi site:snkrdunk.com/en/apparels)
   let apparelId = "";
-  let apparelTitle = `${rawJpName} ${cleanNum ? `[${cleanNum}]` : ""}`.trim();
+  let apparelTitle = `${rawJpName} (${englishBaseName}) ${cleanNum ? `[${cleanNum}]` : ""}`.trim();
   let apparelThumb = "";
+  const serpFallbackSales: HistoryItem[] = [];
 
+  // Step A: Try SNKRDUNK API directly first
   const searchCandidates = [
     `https://snkrdunk.com/v1/apparels?keyword=${encodeURIComponent(kwJp)}&perPage=10&page=1`,
     `https://snkrdunk.com/v1/apparels?keyword=${encodeURIComponent(kwEn)}&perPage=10&page=1`,
@@ -638,7 +639,7 @@ async function fetchRealSnkrdunkData(
     try {
       const res = await fetch(apiUrl, {
         headers: { ...reqHeaders, Accept: "application/json" },
-        signal: AbortSignal.timeout(4500),
+        signal: AbortSignal.timeout(4000),
       });
       if (!res.ok) continue;
       const json = await res.json();
@@ -648,7 +649,6 @@ async function fetchRealSnkrdunkData(
         ? json.data
         : [];
       if (list.length > 0) {
-        // Pick item matching card number if possible
         const best =
           (shortNum &&
             list.find((it: Record<string, unknown>) =>
@@ -663,34 +663,70 @@ async function fetchRealSnkrdunkData(
         }
       }
     } catch {
-      // try next
+      // ignore
     }
   }
 
-  // Step A2: If API blocked, resolve apparel URL via SerpApi Google search on snkrdunk.com/en/apparels
-  if (!apparelId && process.env.SERPAPI_KEY) {
+  // Step B: Use SerpApi Google search on site:snkrdunk.com (bypasses Vercel IP block & finds exact apparel page + snippet prices)
+  if (process.env.SERPAPI_KEY) {
     try {
+      const qStr = `site:snkrdunk.com "${englishBaseName}" ${shortNum || ""} ${
+        grade.toUpperCase() !== "RAW" ? grade : ""
+      }`.trim();
       const params = new URLSearchParams({
         engine: "google",
-        q: `site:snkrdunk.com/en/apparels "${englishBaseName}" ${shortNum || ""}`.trim(),
-        num: "5",
+        q: qStr,
+        num: "8",
         api_key: process.env.SERPAPI_KEY,
       });
       const res = await fetch(
         `https://serpapi.com/search.json?${params.toString()}`,
-        { signal: AbortSignal.timeout(5500) }
+        { signal: AbortSignal.timeout(6000) }
       );
       if (res.ok) {
         const json = await res.json();
         const org = Array.isArray(json?.organic_results) ? json.organic_results : [];
-        for (const r of org) {
-          const link = String((r as Record<string, unknown>).link || "");
+        const now = Date.now();
+
+        for (let i = 0; i < org.length; i++) {
+          const r = org[i] as Record<string, unknown>;
+          const link = String(r.link || "");
+          const titleRaw = String(r.title || "");
+          const snippetRaw = String(r.snippet || "");
+          const combinedText = `${titleRaw} ${snippetRaw}`;
+
           const idM = link.match(/snkrdunk\.com\/(?:en\/)?apparels\/(\d+)/i);
-          if (idM) {
+          if (idM && !apparelId) {
             apparelId = idM[1];
-            const rawT = String((r as Record<string, unknown>).title || "");
-            if (rawT) apparelTitle = rawT.replace(/\s*\|\s*SNKRDUNK.*$/i, "").trim();
-            break;
+            const cleanT = titleRaw.replace(/\s*\|\s*SNKRDUNK.*$/i, "").trim();
+            if (cleanT) apparelTitle = cleanT;
+          }
+
+          // Extract any price mentioned in SNKRDUNK Google snippet (US $37 / $45 / ¥12,000)
+          const usdM = combinedText.match(/(?:US\s*)?\$([0-9,]+(?:\.[0-9]{1,2})?)/i);
+          const jpyM = combinedText.match(/(?:¥|JPY\s*)([0-9,]{3,9})/i);
+          let idrPrice = 0;
+          if (usdM) {
+            idrPrice = Math.round(Number(usdM[1].replace(/,/g, "")) * USD_TO_IDR);
+          } else if (jpyM) {
+            idrPrice = Math.round(Number(jpyM[1].replace(/,/g, "")) * JPY_TO_IDR);
+          }
+
+          if (idrPrice > 0) {
+            const ts = now - serpFallbackSales.length * 86400000;
+            serpFallbackSales.push({
+              id: `snkr-serp-${i}-${idM?.[1] || i}`,
+              source: "SNKRDUNK",
+              title: `${titleRaw.replace(/\s*\|\s*SNKRDUNK.*$/i, "").trim()} (${grade})`,
+              price: idrPrice,
+              grade,
+              date: new Date(ts).toISOString().slice(0, 10),
+              time: "SNKRDUNK JP",
+              sortTs: ts,
+              url: link || defaultSearchUrl,
+              imageUrl: apparelThumb,
+              isLive: true,
+            });
           }
         }
       }
@@ -699,13 +735,15 @@ async function fetchRealSnkrdunkData(
     }
   }
 
+  const productUrl = apparelId
+    ? `https://snkrdunk.com/en/apparels/${apparelId}`
+    : defaultSearchUrl;
+
   if (!apparelId) {
-    return { sales: [], productUrl: defaultSearchUrl };
+    return { sales: serpFallbackSales, productUrl };
   }
 
-  const productUrl = `https://snkrdunk.com/en/apparels/${apparelId}`;
-
-  // Step B: Try SNKRDUNK's internal trading-histories JSON endpoint first
+  // Step C: Try SNKRDUNK trading-histories API & HTML page
   const historyEndpoints = [
     `https://snkrdunk.com/v1/apparels/${apparelId}/trading-histories?perPage=30&page=1`,
     `https://snkrdunk.com/en/v1/apparels/${apparelId}/trading-histories?perPage=30&page=1`,
@@ -715,7 +753,7 @@ async function fetchRealSnkrdunkData(
     try {
       const res = await fetch(hUrl, {
         headers: { ...reqHeaders, Accept: "application/json" },
-        signal: AbortSignal.timeout(4500),
+        signal: AbortSignal.timeout(4000),
       });
       if (!res.ok) continue;
       const json = await res.json();
@@ -770,119 +808,62 @@ async function fetchRealSnkrdunkData(
         }
       }
     } catch {
-      // fallback to HTML scraping
+      // fallback
     }
   }
 
-  // Step C: Fetch SNKRDUNK English apparel HTML page & parse "Trading History" rows (Date | Condition | Price e.g. "16 hours ago | PSA 10 | US $37")
   try {
     const htmlRes = await fetch(productUrl, {
       headers: reqHeaders,
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(5000),
     });
     if (htmlRes.ok) {
       const html = await htmlRes.text();
-
       const ogImgM = html.match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i);
       if (ogImgM?.[1] && !apparelThumb) apparelThumb = ogImgM[1];
 
-      const h1M = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-      if (h1M?.[1]) {
-        const cleanH1 = stripHtml(h1M[1]);
-        if (cleanH1.length > 2) apparelTitle = cleanH1;
-      }
-
       const sales: HistoryItem[] = [];
+      const thIdx = html.search(/Trading History/i);
+      const section = thIdx !== -1 ? html.slice(thIdx, thIdx + 35000) : html;
+      const rowMatches = [...section.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
 
-      // 1. Parse embedded Next.js __NEXT_DATA__ JSON if present
-      const nextDataM = html.match(
-        /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i
-      );
-      if (nextDataM?.[1]) {
-        try {
-          const nd = JSON.parse(nextDataM[1]);
-          const str = JSON.stringify(nd);
-          const histMatches = [
-            ...str.matchAll(
-              /"(?:tradedAt|date|createdAt)"\s*:\s*"([^"]+)"[^{}]{0,200}?"(?:condition|grade|optionName)"\s*:\s*"([^"]+)"[^{}]{0,200}?"(?:price|priceUsd|amount)"\s*:\s*(\d+(?:\.\d+)?)/g
-            ),
-          ];
-          for (let i = 0; i < histMatches.length && sales.length < 15; i++) {
-            const rawD = histMatches[i][1];
-            const cond = histMatches[i][2];
-            const numPrice = Number(histMatches[i][3]);
-            if (!matchesSnkrdunkCondition(cond, grade) || numPrice <= 0) continue;
+      for (let i = 0; i < rowMatches.length && sales.length < 15; i++) {
+        const rowText = stripHtml(rowMatches[i][1]);
+        const priceM = rowText.match(/(?:US\s*)?\$([0-9,]+(?:\.[0-9]{2})?)|¥([0-9,]+)/i);
+        if (!priceM) continue;
 
-            // Heuristic: values < 10000 on /en/ are USD, >= 10000 are JPY
-            const idrPrice =
-              numPrice < 10000
-                ? Math.round(numPrice * USD_TO_IDR)
-                : Math.round(numPrice * JPY_TO_IDR);
-            const { dateStr, ts } = parseFlexibleDate(rawD, sales.length);
+        const condM = rowText.match(
+          /\b(PSA\s*10|PSA\s*9|PSA\s*8|CGC\s*10|CGC\s*9\.5|BGS\s*10|BGS\s*9\.5|ARS\s*10\+?|SGC\s*10|Single|Ungraded|RAW)\b/i
+        );
+        const cond = condM ? condM[1].toUpperCase() : "RAW";
+        if (!matchesSnkrdunkCondition(cond, grade)) continue;
 
-            sales.push({
-              id: `snkr-nd-${apparelId}-${i}`,
-              source: "SNKRDUNK",
-              title: `${apparelTitle} (${cond})`,
-              price: idrPrice,
-              grade,
-              date: dateStr,
-              time: "SNKRDUNK Sold",
-              sortTs: ts,
-              url: productUrl,
-              imageUrl: apparelThumb,
-              isLive: true,
-            });
-          }
-        } catch {
-          // ignore JSON parse error
-        }
-      }
+        const dateM = rowText.match(
+          /(\d+\s+(?:minute|hour|day|week|month)s?\s+ago|[A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/i
+        );
+        const { dateStr, ts } = parseFlexibleDate(
+          dateM?.[1] || "",
+          sales.length
+        );
 
-      // 2. Parse visible HTML table / list rows in "Trading History" section
-      if (sales.length === 0) {
-        const thIdx = html.search(/Trading History/i);
-        const section = thIdx !== -1 ? html.slice(thIdx, thIdx + 35000) : html;
-        const rowMatches = [...section.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
+        const idrPrice = priceM[1]
+          ? Math.round(Number(priceM[1].replace(/,/g, "")) * USD_TO_IDR)
+          : Math.round(Number(priceM[2].replace(/,/g, "")) * JPY_TO_IDR);
+        if (idrPrice <= 0) continue;
 
-        for (let i = 0; i < rowMatches.length && sales.length < 15; i++) {
-          const rowText = stripHtml(rowMatches[i][1]);
-          const priceM = rowText.match(/(?:US\s*)?\$([0-9,]+(?:\.[0-9]{2})?)|¥([0-9,]+)/i);
-          if (!priceM) continue;
-
-          const condM = rowText.match(
-            /\b(PSA\s*10|PSA\s*9|PSA\s*8|CGC\s*10|CGC\s*9\.5|BGS\s*10|BGS\s*9\.5|ARS\s*10\+?|SGC\s*10|Single|Ungraded|RAW)\b/i
-          );
-          const cond = condM ? condM[1].toUpperCase() : "RAW";
-          if (!matchesSnkrdunkCondition(cond, grade)) continue;
-
-          const dateM = rowText.match(
-            /(\d+\s+(?:minute|hour|day|week|month)s?\s+ago|[A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/i
-          );
-          const { dateStr, ts } = parseFlexibleDate(
-            dateM?.[1] || "",
-            sales.length
-          );
-
-          const idrPrice = priceM[1]
-            ? Math.round(Number(priceM[1].replace(/,/g, "")) * USD_TO_IDR)
-            : Math.round(Number(priceM[2].replace(/,/g, "")) * JPY_TO_IDR);
-          if (idrPrice <= 0) continue;
-
-          sales.push({
-            id: `snkr-tr-${apparelId}-${i}`,
-            source: "SNKRDUNK",
-            title: `${apparelTitle} (${cond})`,
-            price: idrPrice,
-            grade,
-            date: dateStr,
-            time: "SNKRDUNK Sold",
-            sortTs: ts,
-            url: productUrl,
-            imageUrl: apparelThumb,
-            isLive: true,
-          });
-        }
+        sales.push({
+          id: `snkr-tr-${apparelId}-${i}`,
+          source: "SNKRDUNK",
+          title: `${apparelTitle} (${cond})`,
+          price: idrPrice,
+          grade,
+          date: dateStr,
+          time: "SNKRDUNK Sold",
+          sortTs: ts,
+          url: productUrl,
+          imageUrl: apparelThumb,
+          isLive: true,
+        });
       }
 
       if (sales.length > 0) {
@@ -893,7 +874,7 @@ async function fetchRealSnkrdunkData(
     // ignore
   }
 
-  return { sales: [], productUrl };
+  return { sales: serpFallbackSales, productUrl };
 }
 
 // 3. TCGplayer Market & Recent Price fetcher (for English EN cards)
@@ -1311,7 +1292,7 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  const cacheKey = `v10|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  const cacheKey = `v11|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {

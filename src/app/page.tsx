@@ -783,7 +783,15 @@ export default function TCGVaultApp() {
       ? marketData?.tcgplayerTop3 || []
       : marketData?.ebayTop3 || [];
 
-  const chartPts = marketData?.chartSeries?.[chartRange] || marketData?.chartPoints || [
+  const chartAnchor = activeMarketPrice > 0 ? activeMarketPrice : (marketData?.marketPriceIdr || fallbackGradePrice);
+  const rawSeries = marketData?.chartSeries?.[chartRange] || marketData?.chartPoints;
+  const chartPts =
+    rawSeries && activeMarketPrice > 0 && marketData?.marketPriceIdr > 0 && activeMarketPrice !== marketData.marketPriceIdr
+      ? rawSeries.map((pt: any) => ({
+          ...pt,
+          price: Math.round(pt.price * (activeMarketPrice / marketData.marketPriceIdr)),
+        }))
+      : rawSeries || [
     { month: "Jun", price: Math.round(activeMarketPrice * 0.85) },
     { month: "Jul", price: Math.round(activeMarketPrice * 0.89) },
     { month: "Agu", price: Math.round(activeMarketPrice * 0.92) },
@@ -1196,7 +1204,7 @@ export default function TCGVaultApp() {
                     {DETAIL_GRADES.map((g) => {
                       const rawBase = marketData?.gradePrices?.RAW || detailCard.rawPrice || detailCard.targetPrice || 85000;
                       const estPrice =
-                        detailGrade === g.id && marketData?.marketPriceIdr
+                        detailGrade === g.id && activeMarketPrice > 0
                           ? activeMarketPrice
                           : marketData?.gradePrices?.[g.id] || getPriceForGrade(rawBase, g.id);
                       return (
