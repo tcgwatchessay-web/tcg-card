@@ -134,10 +134,21 @@ function matchesGradeAndLang(
   return true;
 }
 
+function stripHtml(str: string): string {
+  return str
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function parseSerpDate(
   item: Record<string, unknown>,
   fallbackIdx: number
-): { dateStr: string; ts: number } {
+): { dateStr: string; ts: number; hasExplicitSoldDate: boolean } {
   const candidates: string[] = [];
   if (typeof item.date === "string") candidates.push(item.date);
   if (typeof item.sold_date === "string") candidates.push(item.sold_date);
@@ -158,6 +169,7 @@ function parseSerpDate(
         return {
           dateStr: parsed.toISOString().slice(0, 10),
           ts: parsed.getTime(),
+          hasExplicitSoldDate: true,
         };
       }
     }
@@ -167,6 +179,7 @@ function parseSerpDate(
   return {
     dateStr: new Date(ts).toISOString().slice(0, 10),
     ts,
+    hasExplicitSoldDate: false,
   };
 }
 
@@ -195,8 +208,8 @@ function extractSerpPriceUsd(item: Record<string, unknown>): number {
   return 0;
 }
 
-// 1. SerpApi eBay Sold (fixed: omit unsupported _sop=13 which caused HTTP 400)
-async function fetchSerpApiEbaySold(
+// 1. SerpApi eBay Search (uses valid parameters without deprecated show_only=Sold)
+async function fetchSerpApiEbay(
   query: string,
   targetGrade: string,
   lang: string
@@ -204,12 +217,13 @@ async function fetchSerpApiEbaySold(
   const apiKey = process.env.SERPAPI_KEY;
   if (!apiKey) return { sales: [], rawCount: 0, error: "SERPAPI_KEY_MISSING" };
 
-  const attemptFetch = async (extraParams: Record<string, string>) => {
+  const callSerp = async (extra: Record<string, string>) => {
     const params = new URLSearchParams({
       engine: "ebay",
       ebay_domain: "ebay.com",
       _nkw: query,
-      ...extraParams,
+      _ipg: "50",
+      ...extra,
       api_key: apiKey,
     });
     const res = await fetch(
@@ -221,30 +235,42 @@ async function fetchSerpApiEbaySold(
   };
 
   try {
-    // Primary SerpApi eBay Sold parameter: show_only=Sold (default sort is Ended Recently)
-    let attempt = await attemptFetch({ show_only: "Sold" });
+    let result = await callSerp({});
 
-    // Fallback if show_only=Sold returned HTTP 400
-    if (!attempt.ok && attempt.status === 400) {
-      attempt = await attemptFetch({ show_only: "Completed" });
-    }
-
-    if (!attempt.ok) {
-      const msg =
-        attempt.json?.error || `HTTP_${attempt.status}`;
+    if (!result.ok) {
+      const msg = result.json?.error || `HTTP_${result.status}`;
       return { sales: [], rawCount: 0, error: String(msg) };
     }
-
-    if (attempt.json?.error) {
-      return {
-        sales: [],
-        rawCount: 0,
-        error: String(attempt.json.error),
-      };
+    if (result.json?.error) {
+      return { sales: [], rawCount: 0, error: String(result.json.error) };
     }
 
-    const list = Array.isArray(attempt.json?.organic_results)
-      ? attempt.json.organic_results
+    // Check if SerpApi returned a Sold/Completed popular_filter parameter we can apply
+    const popFilters = Array.isArray(result.json?.popular_filters)
+      ? result.json.popular_filters
+      : [];
+    const soldFilter = popFilters.find(
+      (f: Record<string, unknown>) =>
+        typeof f?.name === "string" &&
+        /\b(sold|completed)\b/i.test(f.name) &&
+        typeof f?.parameter === "string"
+    );
+
+    if (soldFilter?.parameter) {
+      const soldAttempt = await callSerp({
+        popular_filters: String(soldFilter.parameter),
+      });
+      if (
+        soldAttempt.ok &&
+        Array.isArray(soldAttempt.json?.organic_results) &&
+        soldAttempt.json.organic_results.length > 0
+      ) {
+        result = soldAttempt;
+      }
+    }
+
+    const list = Array.isArray(result.json?.organic_results)
+      ? result.json.organic_results
       : [];
     const sales: HistoryItem[] = [];
     const isRawTarget = !targetGrade || targetGrade.toUpperCase() === "RAW";
@@ -259,7 +285,11 @@ async function fetchSerpApiEbaySold(
       if (!link || priceUsd <= 0) continue;
       if (!matchesGradeAndLang(title, targetGrade, lang)) continue;
 
-      const { dateStr, ts } = parseSerpDate(item, sales.length);
+      const { dateStr, ts, hasExplicitSoldDate } = parseSerpDate(
+        item,
+        sales.length
+      );
+      const qtySold = Number(item.extracted_quantity_sold || 0);
 
       sales.push({
         id: `serp-ebay-${i}-${link.slice(-8)}`,
@@ -268,7 +298,10 @@ async function fetchSerpApiEbaySold(
         price: Math.round(priceUsd * USD_TO_IDR),
         grade: isRawTarget ? "RAW" : targetGrade,
         date: dateStr,
-        time: "eBay Sold",
+        time:
+          hasExplicitSoldDate || qtySold > 0
+            ? "eBay Sold"
+            : "eBay Market",
         sortTs: ts,
         url: link,
         imageUrl: thumb,
@@ -286,13 +319,99 @@ async function fetchSerpApiEbaySold(
   }
 }
 
-// 2. PriceCharting — grade breakdown prices
-async function fetchPriceChartingGrades(
+// 2. PriceCharting — grade breakdown prices + completed-auctions eBay sold rows
+function extractDirectItemUrl(
+  trAttrs: string,
+  rowBody: string,
+  fallbackSearchUrl: string
+): string {
+  const directEbay = rowBody.match(
+    /href=["'](https?:\/\/(?:www\.)?ebay\.com\/itm\/[^"'?#]+)/i
+  );
+  if (directEbay) return directEbay[1];
+
+  const trEbayId =
+    trAttrs.match(/id=["']ebay-(\d{8,15})["']/i) ||
+    rowBody.match(/ebay-(\d{8,15})/i) ||
+    rowBody.match(/\/itm\/(\d{8,15})/i);
+  if (trEbayId) return `https://www.ebay.com/itm/${trEbayId[1]}`;
+
+  const titleHref = rowBody.match(
+    /<td[^>]*class=["'][^"']*title[^"']*["'][^>]*>[\s\S]*?href=["']([^"']+)["']/i
+  );
+  if (titleHref) {
+    const rawHref = titleHref[1].replace(/&amp;/g, "&");
+    if (rawHref.startsWith("http")) return rawHref;
+    if (rawHref.startsWith("/")) return `https://www.pricecharting.com${rawHref}`;
+  }
+  return fallbackSearchUrl;
+}
+
+function parsePriceChartingTable(
+  tableHtml: string,
+  targetGrade: string,
+  fallbackName: string,
+  fallbackSearchUrl: string
+): HistoryItem[] {
+  const rowMatches = [...tableHtml.matchAll(/<tr([^>]*)>([\s\S]*?)<\/tr>/gi)];
+  const sales: HistoryItem[] = [];
+  const isRawTarget = !targetGrade || targetGrade.toUpperCase() === "RAW";
+
+  for (let i = 0; i < rowMatches.length && sales.length < 15; i++) {
+    const trAttrs = rowMatches[i][1] || "";
+    const rowBody = rowMatches[i][2] || "";
+
+    const isoDateM = rowBody.match(/(\d{4}-\d{2}-\d{2})/);
+    const priceM =
+      rowBody.match(
+        /<td[^>]*class=["'][^"']*numeric[^"']*["'][^>]*>[\s\S]*?\$([0-9,]+(?:\.[0-9]{2})?)/i
+      ) || rowBody.match(/\$([0-9,]+\.[0-9]{2})/);
+
+    if (!isoDateM || !priceM) continue;
+
+    const titleM = rowBody.match(
+      /<td[^>]*class=["'][^"']*title[^"']*["'][^>]*>([\s\S]*?)<\/td>/i
+    );
+    const rawTitle = titleM ? stripHtml(titleM[1]) : fallbackName;
+    const title =
+      rawTitle.replace(/\s*\[eBay\]\s*$/i, "").trim() || fallbackName;
+
+    const priceUsd = Number(priceM[1].replace(/,/g, ""));
+    if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
+    if (JUNK_LOT_REGEX.test(title)) continue;
+    if (isRawTarget && GRADED_REGEX.test(title)) continue;
+
+    const itemUrl = extractDirectItemUrl(trAttrs, rowBody, fallbackSearchUrl);
+    const ts = new Date(isoDateM[1]).getTime() || Date.now();
+
+    sales.push({
+      id: `pc-ebay-${i}-${isoDateM[1]}-${Math.round(priceUsd * 100)}`,
+      source: "EBAY",
+      title,
+      price: Math.round(priceUsd * USD_TO_IDR),
+      grade: isRawTarget ? "RAW" : targetGrade,
+      date: isoDateM[1],
+      time: "eBay Sold",
+      sortTs: ts,
+      url: itemUrl,
+      isLive: true,
+    });
+  }
+  return sales;
+}
+
+async function fetchPriceChartingData(
   name: string,
   number: string,
   setName: string,
-  lang: string
-): Promise<Record<string, number>> {
+  grade: string,
+  lang: string,
+  fallbackSearchUrl: string
+): Promise<{ sales: HistoryItem[]; gradePrices: Record<string, number> }> {
+  const empty = {
+    sales: [] as HistoryItem[],
+    gradePrices: {} as Record<string, number>,
+  };
   try {
     const cleanNum = cleanNumber(number);
     const shortNum = cleanNum.split("/")[0];
@@ -319,15 +438,18 @@ async function fetchPriceChartingGrades(
       headers,
       signal: AbortSignal.timeout(5500),
     });
-    if (!sRes.ok) return {};
+    if (!sRes.ok) return empty;
     const sHtml = await sRes.text();
 
     let productHtml = sHtml;
-    if (!sHtml.includes('id="used_price"')) {
+    if (
+      !sHtml.includes('id="used_price"') &&
+      !sHtml.includes("completed-auctions")
+    ) {
       const linkMatch =
         sHtml.match(/href="(https:\/\/www\.pricecharting\.com\/game\/[^"]+)"/i) ||
         sHtml.match(/href="(\/game\/[^"]+)"/i);
-      if (!linkMatch) return {};
+      if (!linkMatch) return empty;
       const prodUrl = linkMatch[1].startsWith("http")
         ? linkMatch[1]
         : `https://www.pricecharting.com${linkMatch[1]}`;
@@ -336,7 +458,7 @@ async function fetchPriceChartingGrades(
         headers,
         signal: AbortSignal.timeout(5500),
       });
-      if (!pRes.ok) return {};
+      if (!pRes.ok) return empty;
       productHtml = await pRes.text();
     }
 
@@ -366,9 +488,47 @@ async function fetchPriceChartingGrades(
     if (bgs10 > 0) gradePrices["BGS 10"] = bgs10;
     if (cgc10 > 0) gradePrices["CGC 10"] = cgc10;
 
-    return gradePrices;
+    const tabClassMap: Record<string, string[]> = {
+      RAW: ["completed-auctions-used"],
+      "PSA 10": ["completed-auctions-manual-only"],
+      "PSA 9": ["completed-auctions-graded"],
+      "CGC 9.5": ["completed-auctions-box-only"],
+      "PSA 8": ["completed-auctions-new"],
+      "PSA 7": ["completed-auctions-cib", "completed-auctions-complete"],
+      "BGS 10": ["completed-auctions-bgs-10", "completed-auctions-manual-only"],
+      "CGC 10": [
+        "completed-auctions-condition-17",
+        "completed-auctions-manual-only",
+      ],
+    };
+
+    const candidateClasses = tabClassMap[grade] || ["completed-auctions-used"];
+    let sales: HistoryItem[] = [];
+    const fallbackTitle = `${cleanCardName(name, number)} ${
+      cleanNum ? `#${cleanNum}` : ""
+    }`.trim();
+
+    for (const cls of candidateClasses) {
+      const idx = productHtml.indexOf(cls);
+      if (idx === -1) continue;
+      const slice = productHtml.slice(idx, idx + 120000);
+      const endTable = slice.indexOf("</table>");
+      const tableChunk = endTable !== -1 ? slice.slice(0, endTable + 8) : slice;
+      const parsed = parsePriceChartingTable(
+        tableChunk,
+        grade,
+        fallbackTitle,
+        fallbackSearchUrl
+      );
+      if (parsed.length > 0) {
+        sales = parsed;
+        break;
+      }
+    }
+
+    return { sales, gradePrices };
   } catch {
-    return {};
+    return empty;
   }
 }
 
@@ -414,7 +574,7 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  const cacheKey = `v7|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  const cacheKey = `v8|${name.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   // 1. Check Supabase 12h cache first
@@ -447,13 +607,39 @@ export async function GET(req: NextRequest) {
   )}&LH_Sold=1&LH_Complete=1&_sop=13`;
   const seed = hashSeed(cacheKey);
 
-  // 2. Fetch SerpApi eBay Sold + PriceCharting Grade Prices in parallel
-  const [serpResult, gradePrices] = await Promise.all([
-    fetchSerpApiEbaySold(query, grade, lang),
-    fetchPriceChartingGrades(name, number, setName, lang),
+  // 2. Fetch SerpApi eBay + PriceCharting sold & grade prices in parallel
+  const [serpResult, pcData] = await Promise.all([
+    fetchSerpApiEbay(query, grade, lang),
+    fetchPriceChartingData(name, number, setName, grade, lang, ebaySearchUrl),
   ]);
 
-  const liveEbay = serpResult.sales;
+  const gradePrices = pcData.gradePrices;
+  const fallbackThumb =
+    serpResult.sales.find((s) => s.imageUrl)?.imageUrl || "";
+
+  // Merge PriceCharting historical sold rows + SerpApi eBay items (with thumbnails)
+  const byUrl = new Map<string, HistoryItem>();
+  for (const item of [...pcData.sales, ...serpResult.sales]) {
+    const key = item.url.includes("/itm/")
+      ? item.url.split("?")[0]
+      : `${item.url}|${item.date}|${item.price}`;
+    const existing = byUrl.get(key);
+    if (!existing) {
+      byUrl.set(key, {
+        ...item,
+        imageUrl: item.imageUrl || fallbackThumb,
+      });
+    } else if (!existing.imageUrl && (item.imageUrl || fallbackThumb)) {
+      byUrl.set(key, {
+        ...existing,
+        imageUrl: item.imageUrl || fallbackThumb,
+      });
+    }
+  }
+
+  const liveEbay = Array.from(byUrl.values()).sort(
+    (a, b) => b.sortTs - a.sortTs
+  );
 
   const mult = GRADE_MULTIPLIERS[grade] || 1;
   const pcAnchorForGrade = gradePrices[grade] || 0;
@@ -517,6 +703,7 @@ export async function GET(req: NextRequest) {
     serpApiConfigured: Boolean(process.env.SERPAPI_KEY),
     serpDebug: {
       rawCount: serpResult.rawCount,
+      pcSoldCount: pcData.sales.length,
       filteredCount: liveEbay.length,
       error: serpResult.error || null,
     },
