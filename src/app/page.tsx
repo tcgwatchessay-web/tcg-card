@@ -957,11 +957,151 @@ export default function TCGVaultApp() {
       }));
     }
 
-    // Mode LIST SOLD: plot actual Sold transactions chronologically + update today's WIB point from latest Sold / Listing!
+    // Mode LIST SOLD:
+    // - 1M (Bulan Ini): daily actual Sold transactions in the last 30 days + Hari Ini (WIB)
+    // - 3M (3 Bulan): real 90-day historicalChart (VGPC.chart_data) + recent Sold + Hari Ini (WIB)
+    // - 1Y (1 Tahun): real 12-month historicalChart (VGPC.chart_data) + recent Sold + Hari Ini (WIB)
     const validSold = [...filteredSoldHistory]
       .filter((s: any) => Number(s.price) > 0)
       .sort((a: any, b: any) => (a.sortTs || 0) - (b.sortTs || 0));
 
+    const histRaw: { ts: number; date: string; price: number }[] = Array.isArray(
+      marketData?.historicalChart
+    )
+      ? marketData.historicalChart.filter(
+          (p: any) => Number(p?.price) > 0 && Number(p?.ts) > 0
+        )
+      : [];
+
+    // Helper to evenly downsample a series to maxPoints while keeping first & last points
+    const downsample = <T,>(arr: T[], maxPoints: number): T[] => {
+      if (arr.length <= maxPoints) return arr;
+      const out: T[] = [];
+      for (let i = 0; i < maxPoints; i++) {
+        const idx = Math.round((i * (arr.length - 1)) / (maxPoints - 1));
+        out.push(arr[idx]);
+      }
+      return out;
+    };
+
+    const formatMonthLabelWib = (ts: number, includeYear: boolean) => {
+      const d = new Date(ts);
+      if (Number.isNaN(d.getTime())) return "";
+      return d.toLocaleDateString("id-ID", {
+        month: "short",
+        ...(includeYear ? { year: "2-digit" as const } : {}),
+        timeZone: "Asia/Jakarta",
+      });
+    };
+
+    const liveListingRef =
+      filteredActiveListings.length > 0 ? filteredActiveListings[0].price : 0;
+    const todayPrice =
+      soldMarketPrice > 0
+        ? soldMarketPrice
+        : liveListingRef > 0
+        ? liveListingRef
+        : validSold[validSold.length - 1]?.price || 0;
+
+    // 3M & 1Y: blend real historical price points across the full 90d / 365d window + latest Sold + Hari Ini
+    if (chartRange === "3M" || chartRange === "1Y") {
+      const inWindowHist = histRaw.filter((h) => h.ts >= cutoffTs);
+      const inWindowSold = validSold.filter((s: any) => (s.sortTs || 0) >= cutoffTs);
+
+      // Group points by month (for 1Y) or by date/week (for 3M)
+      const buckets = new Map<string, { ts: number; prices: number[]; dateKey: string; isSold: boolean }>();
+
+      for (const h of inWindowHist) {
+        const key = chartRange === "1Y" ? h.date.slice(0, 7) : h.date;
+        const cur = buckets.get(key);
+        if (cur) {
+          cur.prices.push(h.price);
+          if (h.ts > cur.ts) {
+            cur.ts = h.ts;
+            cur.dateKey = h.date;
+          }
+        } else {
+          buckets.set(key, { ts: h.ts, prices: [h.price], dateKey: h.date, isSold: false });
+        }
+      }
+
+      for (const s of inWindowSold) {
+        const ts = s.sortTs || new Date(s.date || nowTs).getTime() || nowTs;
+        const dStr = s.date || new Date(ts).toISOString().slice(0, 10);
+        const key = chartRange === "1Y" ? dStr.slice(0, 7) : dStr;
+        const cur = buckets.get(key);
+        if (cur) {
+          // Prefer actual recent sold prices for the current bucket
+          if (!cur.isSold) {
+            cur.prices = [s.price];
+            cur.isSold = true;
+          } else {
+            cur.prices.push(s.price);
+          }
+          if (ts > cur.ts) {
+            cur.ts = ts;
+            cur.dateKey = dStr;
+          }
+        } else {
+          buckets.set(key, { ts, prices: [s.price], dateKey: dStr, isSold: true });
+        }
+      }
+
+      const rawCombined = Array.from(buckets.values())
+        .sort((a, b) => a.ts - b.ts)
+        .map((entry) => {
+          const sortedP = [...entry.prices].sort((a, b) => a - b);
+          const med = Math.round(sortedP[Math.floor(sortedP.length / 2)]);
+          const monthLbl =
+            chartRange === "1Y"
+              ? formatMonthLabelWib(
+                  entry.ts,
+                  new Date(entry.ts).getFullYear() !== new Date(nowTs).getFullYear()
+                )
+              : formatWibLabel(entry.ts, false);
+          return {
+            dateKey: entry.dateKey,
+            ts: entry.ts,
+            month: monthLbl,
+            price: med,
+            tag: entry.isSold
+              ? entry.prices.length > 1
+                ? `Sold (${entry.prices.length}x)`
+                : "Sold"
+              : "Historis Pasar",
+          };
+        });
+
+      const sampled = downsample(rawCombined, chartRange === "1Y" ? 7 : 6);
+
+      if (todayPrice > 0) {
+        const lastPt = sampled[sampled.length - 1];
+        if (!lastPt || lastPt.dateKey !== todayWibKey) {
+          sampled.push({
+            dateKey: todayWibKey,
+            ts: nowTs,
+            month: todayWibLabel,
+            price: todayPrice,
+            tag: soldMarketPrice > 0 ? "Hari Ini (Median)" : "Hari Ini (Listing)",
+          });
+        } else {
+          lastPt.month = todayWibLabel;
+          lastPt.price = todayPrice;
+          lastPt.tag = "Hari Ini (Median)";
+        }
+      }
+
+      if (sampled.length >= 2) {
+        return sampled.map(({ month, price, tag, dateKey }) => ({
+          month,
+          price,
+          tag,
+          dateKey,
+        }));
+      }
+    }
+
+    // 1M (Bulan Ini) — or fallback if card has no older historical points yet
     const inWindowSold = validSold.filter((s: any) => (s.sortTs || 0) >= cutoffTs);
     const chosenSold = inWindowSold.length > 0 ? inWindowSold : validSold.slice(-8);
 
@@ -982,7 +1122,7 @@ export default function TCGVaultApp() {
       chosenSold.length > 0 &&
       nowTs - (chosenSold[0].sortTs || nowTs) > 330 * 86_400_000;
 
-    const pts: { month: string; price: number; tag?: string; dateKey?: string; ts: number }[] =
+    const allDailyPts: { month: string; price: number; tag?: string; dateKey?: string; ts: number }[] =
       Array.from(byDate.entries())
         .map(([dateKey, entry]) => {
           const sortedP = [...entry.prices].sort((a, b) => a - b);
@@ -995,20 +1135,9 @@ export default function TCGVaultApp() {
             tag: entry.prices.length > 1 ? `Sold (${entry.prices.length}x)` : "Sold",
           };
         })
-        .sort((a, b) => a.ts - b.ts)
-        .slice(-7);
+        .sort((a, b) => a.ts - b.ts);
 
-    // Always keep chart updated to TODAY (WIB) using latest Sold median or latest Active Listing
-    const liveListingRef =
-      filteredActiveListings.length > 0
-        ? filteredActiveListings[0].price
-        : 0;
-    const todayPrice =
-      soldMarketPrice > 0
-        ? soldMarketPrice
-        : liveListingRef > 0
-        ? liveListingRef
-        : pts[pts.length - 1]?.price || 0;
+    const pts = downsample(allDailyPts, 7);
 
     if (todayPrice > 0) {
       const lastPt = pts[pts.length - 1];

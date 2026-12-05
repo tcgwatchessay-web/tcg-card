@@ -424,7 +424,22 @@ function buildEbayQuery(
 
   if (parsed.isRaw) {
     // Strictly exclude graded slabs from eBay RAW search
-    parts.push("-PSA", "-BGS", "-CGC", "-SGC", "-ARS", "-ACE", "-TAG", "-Beckett", "-graded", "-slab");
+    parts.push(
+      "-PSA",
+      "-BGS",
+      "-CGC",
+      "-SGC",
+      "-ARS",
+      "-AGS",
+      "-ACE",
+      "-TAG",
+      "-CSG",
+      "-GMA",
+      "-HGA",
+      "-Beckett",
+      "-graded",
+      "-slab"
+    );
   } else {
     parts.push(`"${grade.trim()}"`);
     const otherCompanies = ["PSA", "BGS", "CGC", "ARS", "SGC"].filter(
@@ -767,6 +782,7 @@ async function fetchSerpApiEbayListings(
       _nkw: query,
       _sacat: "183454",
       LH_ItemCondition: ebayConditionId,
+      Graded: parsedGrade.isRaw ? "No" : "Yes",
       _ipg: "50",
       _sop: "12", // Best Match for accurate card relevance
       ...extra,
@@ -840,13 +856,12 @@ async function fetchSerpApiEbayListings(
         const extraMeta = `${conditionText} ${subtitleText} ${extText}`.trim();
 
         // Hard condition guard:
-        // - For RAW: reject if eBay says "Graded" OR if condition explicitly mentions a grade/slab
+        // - For RAW: reject ANY "Graded", "Pre-Owned", "Used" slab disguises; ONLY accept genuine raw card conditions!
         if (parsedGrade.isRaw) {
           if (/\bgraded\b/i.test(conditionText) || isGradedText(conditionText)) continue;
-          // If eBay explicitly provided a condition string, reject suspicious non-raw strings
           if (
             conditionText &&
-            !/\b(ungraded|near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|excellent|played|mint|used|pre-owned|open\s*box|brand\s*new|new)\b/i.test(
+            !/\b(ungraded|near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|excellent|played)\b/i.test(
               conditionText
             )
           ) {
@@ -931,9 +946,27 @@ async function fetchSerpApiEbayListings(
       }
     }
 
+    // For RAW: if we have items with explicit "Ungraded"/raw condition from eBay, drop ambiguous empty-condition items
+    const preferExplicitUngraded = (arr: HistoryItem[]) => {
+      if (!parsedGrade.isRaw) return arr;
+      const explicitRaw = arr.filter(
+        (it) =>
+          it.condition &&
+          /\b(ungraded|near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged)\b/i.test(
+            it.condition
+          ) &&
+          !/\bgraded\b/i.test(it.condition)
+      );
+      return explicitRaw.length >= 2 ? explicitRaw : arr;
+    };
+
     return {
-      listings: filterByCardNumberStrict(listings, cardNumber).slice(0, 25),
-      soldFromSerp: filterByCardNumberStrict(soldFromSerp, cardNumber).slice(0, 20),
+      listings: preferExplicitUngraded(
+        filterByCardNumberStrict(listings, cardNumber)
+      ).slice(0, 25),
+      soldFromSerp: preferExplicitUngraded(
+        filterByCardNumberStrict(soldFromSerp, cardNumber)
+      ).slice(0, 20),
       rawCount: list.length,
     };
   } catch (err) {
@@ -1957,6 +1990,120 @@ function parsePriceChartingTable(
   return sales;
 }
 
+// Fast non-blocking eBay item page condition verifier for RAW:
+// Catches slabs like "Graded - AGS 8" or "PSA 3" whose title omits any grader name!
+async function verifyRawEbayItemsNotGraded(
+  items: HistoryItem[]
+): Promise<HistoryItem[]> {
+  if (items.length === 0) return items;
+  const toCheck = items.slice(0, 8);
+  const rest = items.slice(8);
+
+  const checks = await Promise.all(
+    toCheck.map(async (item) => {
+      if (!/^https?:\/\/(?:www\.)?ebay\.com\/itm\//i.test(item.url)) {
+        return { item, keep: true };
+      }
+      try {
+        const res = await fetch(item.url, {
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+          signal: AbortSignal.timeout(2200),
+        });
+        if (!res.ok) return { item, keep: true };
+        const html = await res.text();
+        // Check eBay's Condition field & Item Specifics for graded slab indicators
+        const isGradedOnPage =
+          /Condition[\s\S]{0,160}?\bGraded\s*[-:]/i.test(html) ||
+          /"conditionDisplayName"\s*:\s*"Graded/i.test(html) ||
+          /"Graded"\s*:\s*"Yes"/i.test(html) ||
+          /Professional\s+Grader[\s\S]{0,120}?\b(PSA|BGS|CGC|SGC|ARS|AGS|ACE|TAG|CSG|GMA|HGA|Beckett)\b/i.test(
+            html
+          );
+        return { item, keep: !isGradedOnPage };
+      } catch {
+        return { item, keep: true };
+      }
+    })
+  );
+
+  return [...checks.filter((c) => c.keep).map((c) => c.item), ...rest];
+}
+
+// Extract real historical price chart points from PriceCharting's embedded VGPC.chart_data
+function extractPriceChartingHistory(
+  productHtml: string,
+  grade: string,
+  usdToIdr: number
+): { ts: number; date: string; price: number }[] {
+  try {
+    const startIdx = productHtml.indexOf("VGPC.chart_data");
+    if (startIdx === -1) return [];
+    const eqIdx = productHtml.indexOf("{", startIdx);
+    if (eqIdx === -1) return [];
+
+    // Brace-balanced extraction of VGPC.chart_data JSON object
+    let depth = 0;
+    let endIdx = -1;
+    const maxScan = Math.min(productHtml.length, eqIdx + 250000);
+    for (let i = eqIdx; i < maxScan; i++) {
+      const ch = productHtml[i];
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          endIdx = i + 1;
+          break;
+        }
+      }
+    }
+    if (endIdx === -1) return [];
+
+    const chartData = JSON.parse(productHtml.slice(eqIdx, endIdx)) as Record<
+      string,
+      [number, number][]
+    >;
+
+    const keyMap: Record<string, string[]> = {
+      RAW: ["used"],
+      "PSA 10": ["manualonly"],
+      "PSA 9": ["graded"],
+      "CGC 9.5": ["boxonly"],
+      "PSA 8": ["new"],
+      "PSA 7": ["cib"],
+      "BGS 10": ["bgs10", "manualonly"],
+      "CGC 10": ["condition_17", "manualonly"],
+    };
+
+    const keys = keyMap[grade] || ["used"];
+    for (const k of keys) {
+      const arr = chartData[k];
+      if (!Array.isArray(arr) || arr.length === 0) continue;
+      const pts = arr
+        .filter(
+          (pair) =>
+            Array.isArray(pair) &&
+            Number.isFinite(pair[0]) &&
+            Number.isFinite(pair[1]) &&
+            pair[1] > 0
+        )
+        .map(([ts, cents]) => ({
+          ts,
+          date: new Date(ts).toISOString().slice(0, 10),
+          price: Math.round((cents / 100) * usdToIdr),
+        }))
+        .sort((a, b) => a.ts - b.ts);
+      if (pts.length > 0) return pts;
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
 async function fetchPriceChartingData(
   name: string,
   number: string,
@@ -1966,10 +2113,15 @@ async function fetchPriceChartingData(
   fallbackSearchUrl: string,
   coreTokens: string[],
   usdToIdr: number
-): Promise<{ sales: HistoryItem[]; gradePrices: Record<string, number> }> {
+): Promise<{
+  sales: HistoryItem[];
+  gradePrices: Record<string, number>;
+  historicalChart: { ts: number; date: string; price: number }[];
+}> {
   const empty = {
     sales: [] as HistoryItem[],
     gradePrices: {} as Record<string, number>,
+    historicalChart: [] as { ts: number; date: string; price: number }[],
   };
   try {
     const cleanNum = cleanNumber(number);
@@ -2109,7 +2261,13 @@ async function fetchPriceChartingData(
       if (sales.length > 0) break;
     }
 
-    return { sales, gradePrices };
+    const historicalChart = extractPriceChartingHistory(
+      productHtml,
+      grade,
+      usdToIdr
+    );
+
+    return { sales, gradePrices, historicalChart };
   } catch {
     return empty;
   }
@@ -2233,8 +2391,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v16 so stale Google-snippet SNKRDUNK prices & old fake chart series are cleared immediately
-  const cacheKey = `v16|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v17 so real 1Y/3M historical chart & strict RAW eBay Graded=No verification take effect immediately
+  const cacheKey = `v17|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
@@ -2267,8 +2425,8 @@ export async function GET(req: NextRequest) {
 
   const parsedGradeForUrl = parseTargetGrade(grade);
   const urlCondParam = parsedGradeForUrl.isRaw
-    ? "&_sacat=183454&LH_ItemCondition=4000"
-    : "&_sacat=183454&LH_ItemCondition=2750";
+    ? "&_sacat=183454&LH_ItemCondition=4000&Graded=No"
+    : "&_sacat=183454&LH_ItemCondition=2750&Graded=Yes";
 
   const ebaySearchUrl = `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(
     query
@@ -2371,7 +2529,7 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  const liveEbaySold = filterPriceOutliers(
+  const rawFilteredEbaySold = filterPriceOutliers(
     filterByCardNumberStrict(
       Array.from(soldByUrl.values()).sort((a, b) => b.sortTs - a.sortTs),
       number
@@ -2381,7 +2539,7 @@ export async function GET(req: NextRequest) {
   );
 
   // 2. Assemble eBay ACTIVE LISTINGS (strictly separated from Sold!)
-  const liveEbayListings = filterPriceOutliers(
+  const rawFilteredEbayListings = filterPriceOutliers(
     serpResult.listings.map((item) => ({
       ...item,
       listingType: "LISTING" as const,
@@ -2390,6 +2548,14 @@ export async function GET(req: NextRequest) {
     grade,
     gradePrices
   ).sort((a, b) => a.price - b.price);
+
+  // For RAW: run fast parallel eBay item-page check to strip unlabeled slabs (e.g. "Graded - AGS 8", "PSA 3")
+  const [liveEbaySold, liveEbayListings] = parsedGradeForUrl.isRaw
+    ? await Promise.all([
+        verifyRawEbayItemsNotGraded(rawFilteredEbaySold),
+        verifyRawEbayItemsNotGraded(rawFilteredEbayListings),
+      ])
+    : [rawFilteredEbaySold, rawFilteredEbayListings];
 
   // 3. Assemble SNKRDUNK Sold & Active Listings (JP only, outlier-protected)
   const snkrdunkSold =
@@ -2528,6 +2694,7 @@ export async function GET(req: NextRequest) {
     collectrMarketIdr,
     chartPoints: chartSeries["3M"],
     chartSeries,
+    historicalChart: pcData.historicalChart,
     history: allSoldCombined, // backward compatible alias for soldHistory
     soldHistory: allSoldCombined,
     activeListings: allListingsCombined,
