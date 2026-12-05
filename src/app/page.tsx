@@ -872,7 +872,9 @@ export default function TCGVaultApp() {
       : detailSource === "SNKRDUNK" && isDetailJP
       ? marketData?.snkrdunkTop3 || []
       : detailSource === "TCGPLAYER" && !isDetailJP
-      ? marketData?.tcgplayerTop3 || []
+      ? (marketData?.tcgplayerSoldTop3?.length > 0
+          ? marketData.tcgplayerSoldTop3
+          : marketData?.tcgplayerTop3 || [])
       : marketData?.ebayTop3 || [];
 
   const sortMarketList = (list: any[], defaultMode: "SOLD" | "LISTING") =>
@@ -2001,7 +2003,7 @@ export default function TCGVaultApp() {
                           key={h.id || idx}
                           className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50 transition"
                         >
-                          {h.imageUrl && (
+                          {h.imageUrl ? (
                             <button
                               type="button"
                               onClick={() => setZoomedImg(upgradeCardImage(h.imageUrl))}
@@ -2015,6 +2017,22 @@ export default function TCGVaultApp() {
                                 className="w-full h-full object-cover"
                               />
                             </button>
+                          ) : (
+                            <div
+                              className={`w-11 h-11 rounded-lg border shrink-0 flex items-center justify-center text-[9px] font-black tracking-tight ${
+                                h.source === "TCGPLAYER"
+                                  ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                                  : h.source === "SNKRDUNK"
+                                  ? "bg-rose-50 border-rose-200 text-rose-700"
+                                  : "bg-blue-50 border-blue-200 text-blue-700"
+                              }`}
+                            >
+                              {h.source === "TCGPLAYER"
+                                ? "TCG"
+                                : h.source === "SNKRDUNK"
+                                ? "SNKR"
+                                : "eBay"}
+                            </div>
                           )}
                           <a
                             href={h.url}

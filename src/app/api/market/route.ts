@@ -1774,31 +1774,49 @@ async function fetchTcgplayerData(
   return { marketPriceIdr: 0, listings: [], searchUrl };
 }
 
-// 5. PriceCharting — accurate JP/EN product matching + grade breakdown + real eBay Sold completed auctions
+// 5. PriceCharting — accurate JP/EN product matching + grade breakdown + real eBay & TCGplayer Sold rows
 function extractDirectItemUrl(
   trAttrs: string,
   rowBody: string,
+  rowTitle: string,
+  isTcgplayerRow: boolean,
+  tcgplayerUrl: string,
   fallbackSearchUrl: string
 ): string {
+  if (isTcgplayerRow) {
+    const directTcgp = rowBody.match(
+      /href=["'](https?:\/\/(?:www\.)?tcgplayer\.com\/[^"']+)["']/i
+    );
+    if (directTcgp) return directTcgp[1].replace(/&amp;/g, "&");
+    return (
+      tcgplayerUrl ||
+      `https://www.tcgplayer.com/search/all/product?q=${encodeURIComponent(rowTitle)}&view=grid`
+    );
+  }
+
+  // Extract direct eBay item ID and append eBay's View Original Listing params (?nordt=true&orig_cvip=true)
+  // so eBay shows the actual SOLD listing instead of redirecting every old sold link to the same active listing!
   const directEbay = rowBody.match(
-    /href=["'](https?:\/\/(?:www\.)?ebay\.com\/itm\/[^"'?#]+)/i
+    /href=["'](https?:\/\/(?:www\.)?ebay\.com\/itm\/(?:[^"'?#]*\/)?(\d{8,15}))/i
   );
-  if (directEbay) return directEbay[1];
+  if (directEbay) {
+    return `https://www.ebay.com/itm/${directEbay[2]}?nordt=true&orig_cvip=true`;
+  }
 
   const trEbayId =
     trAttrs.match(/id=["']ebay-(\d{8,15})["']/i) ||
     rowBody.match(/ebay-(\d{8,15})/i) ||
     rowBody.match(/\/itm\/(\d{8,15})/i);
-  if (trEbayId) return `https://www.ebay.com/itm/${trEbayId[1]}`;
-
-  const titleHref = rowBody.match(
-    /<td[^>]*class=["'][^"']*title[^"']*["'][^>]*>[\s\S]*?href=["'](https?:\/\/(?:www\.)?ebay\.[^"']+)["']/i
-  );
-  if (titleHref) {
-    return titleHref[1].replace(/&amp;/g, "&");
+  if (trEbayId) {
+    return `https://www.ebay.com/itm/${trEbayId[1]}?nordt=true&orig_cvip=true`;
   }
 
-  // NEVER return a pricecharting.com URL for an eBay row — always link to eBay!
+  // No direct item ID: link to a per-row specific eBay Sold search for THIS exact title (never identical generic link)
+  if (rowTitle && rowTitle.length >= 4) {
+    return `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(
+      rowTitle
+    )}&LH_Sold=1&LH_Complete=1`;
+  }
   return fallbackSearchUrl;
 }
 
@@ -1881,6 +1899,7 @@ function parsePriceChartingTable(
   targetGrade: string,
   fallbackName: string,
   fallbackSearchUrl: string,
+  tcgplayerUrl: string,
   coreTokens: string[],
   rawJpName: string,
   cardNumber: string,
@@ -1916,8 +1935,12 @@ function parsePriceChartingTable(
       /<td[^>]*class=["'][^"']*title[^"']*["'][^>]*>([\s\S]*?)<\/td>/i
     );
     const rawTitle = titleM ? stripHtml(titleM[1]) : fallbackName;
+    const isTcgplayerRow =
+      /\[tcgplayer\]/i.test(rawTitle) || /tcgplayer\.com/i.test(rowBody);
     const title =
-      normalizeWidth(rawTitle).replace(/\s*\[eBay\]\s*$/i, "").trim() || fallbackName;
+      normalizeWidth(rawTitle)
+        .replace(/\s*\[(?:eBay|TCGPlayer)\]\s*$/i, "")
+        .trim() || fallbackName;
 
     const priceUsd = Number(priceM[1].replace(/,/g, ""));
     if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
@@ -1948,21 +1971,36 @@ function parsePriceChartingTable(
       coreTokens.some((t) => titleLower.includes(t));
     if (!hasMatch) continue;
 
-    const itemUrl = extractDirectItemUrl(trAttrs, rowBody, fallbackSearchUrl);
+    // Extract actual row-specific thumbnail ONLY if PriceCharting HTML has one (never reuse another listing's photo!)
+    const rowImgM = rowBody.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/i);
+    const rowThumb =
+      rowImgM?.[1] && !/pricecharting\.com\/images\/(ebay|tcgplayer|icon)/i.test(rowImgM[1])
+        ? upgradeThumbUrl(rowImgM[1])
+        : "";
+
+    const itemUrl = extractDirectItemUrl(
+      trAttrs,
+      rowBody,
+      title,
+      isTcgplayerRow,
+      tcgplayerUrl,
+      fallbackSearchUrl
+    );
     const { dateStr, ts } = parseFlexibleDate(rawDateText, sales.length);
 
     sales.push({
-      id: `pc-ebay-${i}-${dateStr}-${Math.round(priceUsd * 100)}`,
-      source: "EBAY",
+      id: `pc-${isTcgplayerRow ? "tcgp" : "ebay"}-${i}-${dateStr}-${Math.round(priceUsd * 100)}`,
+      source: isTcgplayerRow ? "TCGPLAYER" : "EBAY",
       listingType: "SOLD",
       title,
       price: Math.round(priceUsd * usdToIdr),
       grade: parsedGrade.isRaw ? "RAW" : targetGrade,
       condition: parsedGrade.isRaw ? "Ungraded" : targetGrade,
       date: dateStr,
-      time: "eBay Sold",
+      time: isTcgplayerRow ? "TCGplayer Sold" : "eBay Sold",
       sortTs: ts,
       url: itemUrl,
+      imageUrl: rowThumb,
       isLive: true,
     });
   }
@@ -2090,6 +2128,7 @@ async function fetchPriceChartingData(
   grade: string,
   lang: string,
   fallbackSearchUrl: string,
+  tcgplayerSearchUrl: string,
   coreTokens: string[],
   usdToIdr: number
 ): Promise<{
@@ -2227,6 +2266,7 @@ async function fetchPriceChartingData(
           grade,
           fallbackTitle,
           fallbackSearchUrl,
+          tcgplayerSearchUrl,
           coreTokens,
           name,
           cleanNum,
@@ -2370,8 +2410,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v18 so v17 0-listing cache entries are bypassed immediately
-  const cacheKey = `v18|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v19 so separated TCGplayer/eBay sold rows, original eBay sold links, and unique photos take effect immediately
+  const cacheKey = `v19|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
@@ -2416,10 +2456,14 @@ export async function GET(req: NextRequest) {
 
   const seed = hashSeed(cacheKey);
 
+  const tcgpDefaultUrl = `https://www.tcgplayer.com/search/all/product?q=${encodeURIComponent(
+    [englishBaseName, number.split("/")[0]].filter(Boolean).join(" ").trim()
+  )}&view=grid`;
+
   // Fetch all market sources in parallel:
   // - SerpApi eBay (Active Listings + any explicit sold)
   // - Direct eBay Sold HTML fallback
-  // - PriceCharting (exact JP/EN product grade breakdown + verified eBay completed/sold auctions)
+  // - PriceCharting (exact JP/EN product grade breakdown + verified eBay & TCGplayer completed/sold rows + real 1Y chart)
   // - SNKRDUNK (JP cards only: strict card matching + Trading History Sold + Active Listings)
   // - TCGplayer (EN cards only: Market + Active Listed)
   const [serpResult, directEbaySold, pcData, snkrResult, tcgpResult] =
@@ -2449,6 +2493,7 @@ export async function GET(req: NextRequest) {
         grade,
         lang,
         ebaySearchUrl,
+        tcgpDefaultUrl,
         coreTokens,
         usdToIdr
       ),
@@ -2478,32 +2523,37 @@ export async function GET(req: NextRequest) {
     ]);
 
   const gradePrices = pcData.gradePrices;
-  const fallbackThumb =
-    serpResult.listings.find((s) => s.imageUrl)?.imageUrl ||
-    directEbaySold.find((s) => s.imageUrl)?.imageUrl ||
-    "";
 
-  // 1. Assemble VERIFIED eBay SOLD items (PriceCharting completed auctions + Direct eBay Sold + explicit SerpApi Sold)
+  // Separate PriceCharting rows cleanly into eBay Sold vs TCGplayer Sold!
+  const pcEbaySold = pcData.sales.filter((s) => s.source === "EBAY");
+  const pcTcgplayerSold = pcData.sales
+    .filter((s) => s.source === "TCGPLAYER")
+    .map((s) => ({
+      ...s,
+      url: tcgpResult.searchUrl || s.url,
+    }));
+
+  // 1. Assemble VERIFIED eBay SOLD items (NEVER stamp a fake duplicate thumbnail from Active Listing #1 onto Sold rows!)
   const soldByUrl = new Map<string, HistoryItem>();
   for (const item of [
-    ...pcData.sales,
+    ...pcEbaySold,
     ...directEbaySold,
     ...serpResult.soldFromSerp,
   ]) {
     const key = item.url.includes("/itm/")
       ? item.url.split("?")[0]
-      : `${item.url}|${item.date}|${item.price}`;
+      : `${item.source}|${item.title}|${item.date}|${item.price}`;
     const existing = soldByUrl.get(key);
     if (!existing) {
       soldByUrl.set(key, {
         ...item,
         listingType: "SOLD",
-        imageUrl: upgradeThumbUrl(item.imageUrl || fallbackThumb),
+        imageUrl: item.imageUrl ? upgradeThumbUrl(item.imageUrl) : "",
       });
-    } else if (!existing.imageUrl && (item.imageUrl || fallbackThumb)) {
+    } else if (!existing.imageUrl && item.imageUrl) {
       soldByUrl.set(key, {
         ...existing,
-        imageUrl: upgradeThumbUrl(item.imageUrl || fallbackThumb),
+        imageUrl: upgradeThumbUrl(item.imageUrl),
       });
     }
   }
@@ -2517,12 +2567,12 @@ export async function GET(req: NextRequest) {
     gradePrices
   );
 
-  // 2. Assemble eBay ACTIVE LISTINGS (strictly separated from Sold!)
+  // 2. Assemble eBay ACTIVE LISTINGS (each listing keeps its own real unique eBay thumbnail!)
   const rawFilteredEbayListings = filterPriceOutliers(
     serpResult.listings.map((item) => ({
       ...item,
       listingType: "LISTING" as const,
-      imageUrl: upgradeThumbUrl(item.imageUrl || fallbackThumb),
+      imageUrl: item.imageUrl ? upgradeThumbUrl(item.imageUrl) : "",
     })),
     grade,
     gradePrices
@@ -2554,7 +2604,15 @@ export async function GET(req: NextRequest) {
         )
       : [];
 
-  // 4. Assemble TCGplayer Listings (EN only)
+  // 4. Assemble TCGplayer Sold & Active Listings (EN only)
+  const tcgplayerSold =
+    lang === "EN"
+      ? filterPriceOutliers(
+          pcTcgplayerSold.sort((a, b) => b.sortTs - a.sortTs),
+          grade,
+          gradePrices
+        )
+      : [];
   const tcgplayerListings = lang === "EN" ? tcgpResult.listings : [];
 
   // 5. Compute accurate medians STRICTLY from Sold / Grade Anchor (never polluted by Active Listings!)
@@ -2577,7 +2635,9 @@ export async function GET(req: NextRequest) {
 
   const tcgplayerMarketIdr =
     lang === "EN"
-      ? tcgpResult.marketPriceIdr > 0
+      ? tcgplayerSold.length > 0
+        ? medianOfThree(tcgplayerSold.map((h) => h.price))
+        : tcgpResult.marketPriceIdr > 0
         ? tcgpResult.marketPriceIdr
         : Math.round(ebaySoldMedianIdr * (0.96 + seededRand(seed, 44) * 0.06))
       : 0;
@@ -2606,9 +2666,11 @@ export async function GET(req: NextRequest) {
     ...tcgplayerListings,
   ].sort((a, b) => a.price - b.price);
 
-  const allSoldCombined = [...liveEbaySold, ...snkrdunkSold].sort(
-    (a, b) => b.sortTs - a.sortTs
-  );
+  const allSoldCombined = [
+    ...liveEbaySold,
+    ...tcgplayerSold,
+    ...snkrdunkSold,
+  ].sort((a, b) => b.sortTs - a.sortTs);
 
   const allListingMedianIdr =
     allListingsCombined.length > 0
@@ -2668,6 +2730,7 @@ export async function GET(req: NextRequest) {
     ebayListingsTop3: liveEbayListings.slice(0, 3),
     snkrdunkTop3: snkrdunkSold.slice(0, 3),
     snkrdunkListingsTop3: snkrdunkListings.slice(0, 3),
+    tcgplayerSoldTop3: tcgplayerSold.slice(0, 3),
     tcgplayerTop3: tcgplayerListings.slice(0, 3),
     tcgplayerMarketIdr,
     collectrMarketIdr,
