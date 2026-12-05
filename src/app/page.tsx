@@ -2008,12 +2008,15 @@ export default function TCGVaultApp() {
                               type="button"
                               onClick={() => setZoomedImg(upgradeCardImage(h.imageUrl))}
                               title="Klik untuk perbesar foto listing"
-                              className="w-11 h-14 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 cursor-zoom-in"
+                              className="w-11 h-14 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 cursor-zoom-in flex items-center justify-center text-[9px] font-black text-slate-400"
                             >
                               <img
                                 src={h.imageUrl}
                                 alt={h.title}
                                 loading="lazy"
+                                onError={(e) => {
+                                  (e.currentTarget as HTMLImageElement).style.display = "none";
+                                }}
                                 className="w-full h-full object-cover"
                               />
                             </button>

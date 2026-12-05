@@ -1798,21 +1798,11 @@ function extractDirectItemUrl(
     );
   }
 
-  // Extract direct eBay item ID and append eBay's View Original Listing params (?nordt=true&orig_cvip=true)
-  // so eBay shows the actual SOLD listing instead of redirecting every old sold link to the same active listing!
-  const directEbay = rowBody.match(
-    /href=["'](https?:\/\/(?:www\.)?ebay\.com\/itm\/(?:[^"'?#]*\/)?(\d{8,15}))/i
-  );
-  if (directEbay) {
-    return `https://www.ebay.com/itm/${directEbay[2]}?nordt=true&orig_cvip=true`;
-  }
-
-  const trEbayId =
-    trAttrs.match(/id=["']ebay-(\d{8,15})["']/i) ||
-    rowBody.match(/ebay-(\d{8,15})/i) ||
-    rowBody.match(/\/itm\/(\d{8,15})/i);
-  if (trEbayId) {
-    return `https://www.ebay.com/itm/${trEbayId[1]}?nordt=true&orig_cvip=true`;
+  // Extract direct eBay item ID (supports direct href, tr id="ebay-...", and URL-encoded %2Fitm%2F)
+  // Append eBay's View Original Listing params (?nordt=true&orig_cvip=true)
+  const itemId = extractEbayItemId(`${trAttrs} ${rowBody}`);
+  if (itemId) {
+    return `https://www.ebay.com/itm/${itemId}?nordt=true&orig_cvip=true`;
   }
 
   // No direct item ID: link to a per-row specific eBay Sold search for THIS exact title (never identical generic link)
@@ -2025,9 +2015,18 @@ function parsePriceChartingTable(
   return sales;
 }
 
-// Fast parallel eBay item page enricher + RAW condition verifier:
-// 1. For RAW: catches unlabeled slabs like "Graded - AGS 8" or "PSA 3" whose title omits any grader name
-// 2. For SOLD (both RAW & Graded): extracts each sold listing's OWN unique real photo (og:image / i.ebayimg.com)
+function extractEbayItemId(text: string): string {
+  const m =
+    text.match(/id=["']ebay-(\d{8,15})["']/i) ||
+    text.match(/ebay-(\d{8,15})/i) ||
+    text.match(/(?:\/itm\/(?:[^"'?#/\s]*\/)?|%2Fitm%2F)(\d{8,15})/i) ||
+    text.match(/(?:itemId|item_id|data-ebay-id)[=:]["']?(\d{8,15})/i);
+  return m ? m[1] : "";
+}
+
+// Fast parallel eBay SOLD photo fetcher + RAW hidden-slab verifier:
+// 1. Tries eBay's direct image CDN first: https://i.ebayimg.com/images/i/{ITEM_ID}-0-1/s-l500.jpg (0 API credits!)
+// 2. Falls back to SerpApi engine=ebay_product (for top sold items) to get the REAL unique photo + true eBay Condition!
 async function enrichAndVerifyEbayItems(
   items: HistoryItem[],
   isRaw: boolean,
@@ -2037,67 +2036,137 @@ async function enrichAndVerifyEbayItems(
   if (items.length === 0) return items;
   const toCheck = items.slice(0, maxCheck);
   const rest = items.slice(maxCheck);
+  const serpKey = process.env.SERPAPI_KEY || "";
 
   const checks = await Promise.all(
-    toCheck.map(async (item) => {
-      if (!/^https?:\/\/(?:www\.)?ebay\.com\/itm\//i.test(item.url)) {
-        return { item, keep: true };
-      }
+    toCheck.map(async (item, idx) => {
+      const itemId = extractEbayItemId(item.url);
+      if (!itemId) return { item, keep: true };
+
       const needPhoto = fetchPhotos && !item.imageUrl;
-      if (!isRaw && !needPhoto) {
-        return { item, keep: true };
-      }
-      try {
-        const res = await fetch(item.url, {
-          headers: {
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
-          },
-          signal: AbortSignal.timeout(2500),
-        });
-        if (!res.ok) return { item, keep: true };
-        const html = await res.text();
+      if (!isRaw && !needPhoto) return { item, keep: true };
 
-        // 1. If RAW, check eBay's Condition field & Item Specifics for hidden graded slabs
-        if (isRaw) {
-          const isGradedOnPage =
-            /Condition[\s\S]{0,160}?\bGraded\s*[-:]/i.test(html) ||
-            /"conditionDisplayName"\s*:\s*"Graded/i.test(html) ||
-            /"Graded"\s*:\s*"Yes"/i.test(html) ||
-            /Professional\s+Grader[\s\S]{0,120}?\b(PSA|BGS|CGC|SGC|ARS|AGS|ACE|TAG|CSG|GMA|HGA|Beckett)\b/i.test(
-              html
-            );
-          if (isGradedOnPage) {
-            return { item, keep: false };
+      let photoUrl = item.imageUrl || "";
+
+      // Step 1: Fast zero-credit eBay EPS Image CDN check (works directly from Vercel!)
+      if (needPhoto) {
+        const cdnUrl = `https://i.ebayimg.com/images/i/${itemId}-0-1/s-l500.jpg`;
+        try {
+          const headRes = await fetch(cdnUrl, {
+            method: "HEAD",
+            signal: AbortSignal.timeout(1800),
+          });
+          if (headRes.ok) {
+            photoUrl = cdnUrl;
           }
+        } catch {
+          // try next step
         }
-
-        // 2. Extract this specific sold listing's own real photo from eBay HTML
-        let updatedItem = item;
-        if (needPhoto) {
-          const ogImg =
-            html.match(
-              /<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["'](https:\/\/i\.ebayimg\.com\/[^"']+)["']/i
-            ) ||
-            html.match(
-              /<meta[^>]+content=["'](https:\/\/i\.ebayimg\.com\/[^"']+)["'][^>]+(?:property|name)=["'](?:og:image|twitter:image)["']/i
-            ) ||
-            html.match(
-              /(https:\/\/i\.ebayimg\.com\/images\/g\/[A-Za-z0-9~_-]+\/s-l(?:1600|1200|800|500|400|300)\.(?:jpg|jpeg|png|webp))/i
-            );
-          if (ogImg?.[1]) {
-            updatedItem = {
-              ...item,
-              imageUrl: upgradeThumbUrl(ogImg[1]),
-            };
-          }
-        }
-
-        return { item: updatedItem, keep: true };
-      } catch {
-        return { item, keep: true };
       }
+
+      // Step 2: Use SerpApi engine=ebay_product (reliable from Vercel, cached 12h in Supabase)
+      // for up to the top 6 sold items when photo is still missing, or top 4 RAW items needing condition verification
+      const shouldUseSerpProduct =
+        Boolean(serpKey) &&
+        ((needPhoto && !photoUrl && idx < 6) || (isRaw && !photoUrl && idx < 4));
+
+      if (shouldUseSerpProduct) {
+        try {
+          const params = new URLSearchParams({
+            engine: "ebay_product",
+            product_id: itemId,
+            api_key: serpKey,
+          });
+          const res = await fetch(
+            `https://serpapi.com/search.json?${params.toString()}`,
+            { signal: AbortSignal.timeout(5500) }
+          );
+          if (res.ok) {
+            const json = await res.json().catch(() => null);
+            const pr = json?.product_results as Record<string, unknown> | undefined;
+            if (pr) {
+              // Verify true eBay Condition on RAW items (catches "Graded - AGS 8", "PSA 3", etc.)
+              if (isRaw) {
+                const condStr = String(pr.condition || "");
+                const specsStr = JSON.stringify(pr.item_specifications || "");
+                if (
+                  /\bgraded\b/i.test(condStr) ||
+                  isGradedText(condStr) ||
+                  /"Graded"\s*:\s*"Yes"/i.test(specsStr) ||
+                  /"Professional Grader"/i.test(specsStr)
+                ) {
+                  return { item, keep: false };
+                }
+              }
+
+              // Extract real unique listing photo from SerpApi ebay_product
+              if (!photoUrl) {
+                const media = Array.isArray(pr.media)
+                  ? (pr.media as Record<string, Record<string, string>>[])
+                  : [];
+                const mediaImg =
+                  media[0]?.image?.link ||
+                  media[0]?.thumbnail?.link ||
+                  (typeof pr.thumbnail === "string" ? pr.thumbnail : "") ||
+                  "";
+                if (mediaImg) {
+                  photoUrl = upgradeThumbUrl(mediaImg);
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore timeout
+        }
+      }
+
+      // Step 3: Lightweight direct eBay HTML fallback ONLY if still missing photo or RAW check
+      if ((needPhoto && !photoUrl) || (isRaw && !shouldUseSerpProduct)) {
+        try {
+          const res = await fetch(item.url, {
+            headers: {
+              "User-Agent":
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+              "Accept-Language": "en-US,en;q=0.9",
+            },
+            signal: AbortSignal.timeout(2200),
+          });
+          if (res.ok) {
+            const html = await res.text();
+            if (isRaw) {
+              const isGradedOnPage =
+                /Condition[\s\S]{0,160}?\bGraded\s*[-:]/i.test(html) ||
+                /"conditionDisplayName"\s*:\s*"Graded/i.test(html) ||
+                /"Graded"\s*:\s*"Yes"/i.test(html) ||
+                /Professional\s+Grader[\s\S]{0,120}?\b(PSA|BGS|CGC|SGC|ARS|AGS|ACE|TAG|CSG|GMA|HGA|Beckett)\b/i.test(
+                  html
+                );
+              if (isGradedOnPage) {
+                return { item, keep: false };
+              }
+            }
+            if (needPhoto && !photoUrl) {
+              const ogImg =
+                html.match(
+                  /<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["'](https:\/\/i\.ebayimg\.com\/[^"']+)["']/i
+                ) ||
+                html.match(
+                  /(https:\/\/i\.ebayimg\.com\/images\/g\/[A-Za-z0-9~_-]+\/s-l(?:1600|1200|800|500|400|300)\.(?:jpg|jpeg|png|webp))/i
+                );
+              if (ogImg?.[1]) {
+                photoUrl = upgradeThumbUrl(ogImg[1]);
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      return {
+        item: photoUrl ? { ...item, imageUrl: photoUrl } : item,
+        keep: true,
+      };
     })
   );
 
@@ -2464,8 +2533,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v20 so real per-item Sold listing photos are fetched & cached
-  const cacheKey = `v20|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v21 so eBay CDN + SerpApi ebay_product Sold photos populate immediately
+  const cacheKey = `v21|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
