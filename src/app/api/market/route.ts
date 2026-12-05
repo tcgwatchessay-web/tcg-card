@@ -2028,217 +2028,46 @@ function extractEbayItemId(text: string): string {
   return m ? m[1] : "";
 }
 
-// Fast parallel eBay SOLD photo fetcher + RAW hidden-slab verifier:
-// 1. Tries eBay's direct image CDN first: https://i.ebayimg.com/images/i/{ITEM_ID}-0-1/s-l500.jpg (0 API credits!)
-// 2. Falls back to SerpApi engine=ebay_product (for top sold items) to get the REAL unique photo + true eBay Condition!
-async function enrichAndVerifyEbayItems(
+// Fast zero-credit RAW hidden-slab verifier (no SerpApi ebay_product calls — saves SerpApi quota & speeds up loading!)
+async function verifyRawEbayItemsNotGraded(
   items: HistoryItem[],
-  isRaw: boolean,
-  fetchPhotos: boolean,
-  maxCheck = 12
+  maxCheck = 8
 ): Promise<HistoryItem[]> {
   if (items.length === 0) return items;
   const toCheck = items.slice(0, maxCheck);
   const rest = items.slice(maxCheck);
-  const serpKey = process.env.SERPAPI_KEY || "";
 
   const checks = await Promise.all(
-    toCheck.map(async (item, idx) => {
-      const itemId = extractEbayItemId(item.url);
-      if (!itemId) return { item, keep: true };
-
-      const needPhoto = fetchPhotos && !item.imageUrl;
-      if (!isRaw && !needPhoto) return { item, keep: true };
-
-      let photoUrl = item.imageUrl || "";
-
-      // Step 1: Fast zero-credit eBay EPS Image CDN check (works directly from Vercel!)
-      if (needPhoto) {
-        const cdnUrl = `https://i.ebayimg.com/images/i/${itemId}-0-1/s-l500.jpg`;
-        try {
-          const headRes = await fetch(cdnUrl, {
-            method: "HEAD",
-            signal: AbortSignal.timeout(1800),
-          });
-          if (headRes.ok) {
-            photoUrl = cdnUrl;
-          }
-        } catch {
-          // try next step
-        }
+    toCheck.map(async (item) => {
+      if (!/^https?:\/\/(?:www\.)?ebay\.com\/itm\//i.test(item.url)) {
+        return { item, keep: true };
       }
-
-      // Step 2: Use SerpApi engine=ebay_product (reliable from Vercel, cached 12h in Supabase)
-      // for up to the top 10 sold items when photo is still missing, or top 4 RAW items needing condition verification
-      const shouldUseSerpProduct =
-        Boolean(serpKey) &&
-        ((needPhoto && !photoUrl && idx < 10) || (isRaw && !photoUrl && idx < 4));
-
-      if (shouldUseSerpProduct) {
-        try {
-          const params = new URLSearchParams({
-            engine: "ebay_product",
-            ebay_domain: "ebay.com",
-            product_id: itemId,
-            api_key: serpKey,
-          });
-          const res = await fetch(
-            `https://serpapi.com/search.json?${params.toString()}`,
-            { signal: AbortSignal.timeout(6500) }
+      try {
+        const res = await fetch(item.url, {
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+          signal: AbortSignal.timeout(2000),
+        });
+        if (!res.ok) return { item, keep: true };
+        const html = await res.text();
+        const isGradedOnPage =
+          /Condition[\s\S]{0,160}?\bGraded\s*[-:]/i.test(html) ||
+          /"conditionDisplayName"\s*:\s*"Graded/i.test(html) ||
+          /"Graded"\s*:\s*"Yes"/i.test(html) ||
+          /Professional\s+Grader[\s\S]{0,120}?\b(PSA|BGS|CGC|SGC|ARS|AGS|ACE|TAG|CSG|GMA|HGA|Beckett)\b/i.test(
+            html
           );
-          if (res.ok) {
-            const json = await res.json().catch(() => null);
-            const pr = json?.product_results as Record<string, unknown> | undefined;
-            if (pr) {
-              // CRITICAL: eBay often redirects ended/sold /itm/{id} requests to a single "Similar Active Listing"!
-              // Verify that SerpApi actually returned the SAME itemId before trusting its photo or condition!
-              const returnedId = String(
-                pr.product_id || extractEbayItemId(String(pr.product_link || "")) || ""
-              ).trim();
-              const isSameItem = !returnedId || returnedId === itemId;
-
-              if (isSameItem) {
-                // Verify true eBay Condition on RAW items (catches "Graded - AGS 8", "PSA 3", etc.)
-                if (isRaw) {
-                  const condStr = String(pr.condition || "");
-                  const specsStr = JSON.stringify(pr.item_specifications || "");
-                  if (
-                    /\bgraded\b/i.test(condStr) ||
-                    isGradedText(condStr) ||
-                    /"Graded"\s*:\s*"Yes"/i.test(specsStr) ||
-                    /"Professional Grader"/i.test(specsStr)
-                  ) {
-                    return { item, keep: false };
-                  }
-                }
-
-                // Extract real unique listing photo from SerpApi ebay_product
-                // Note: pr.media[0].image is an ARRAY of { link, size } objects (e.g. s-l140, s-l500, s-l1600)!
-                if (!photoUrl) {
-                  let foundImg = "";
-                  const media = Array.isArray(pr.media)
-                    ? (pr.media as Record<string, unknown>[])
-                    : [];
-                  for (const mItem of media) {
-                    const imgField = mItem?.image;
-                    if (Array.isArray(imgField) && imgField.length > 0) {
-                      const lastObj = imgField[imgField.length - 1] as Record<string, unknown>;
-                      const firstObj = imgField[0] as Record<string, unknown>;
-                      const linkVal = String(lastObj?.link || firstObj?.link || "");
-                      if (linkVal) {
-                        foundImg = linkVal;
-                        break;
-                      }
-                    } else if (imgField && typeof imgField === "object") {
-                      const linkVal = String((imgField as Record<string, unknown>).link || "");
-                      if (linkVal) {
-                        foundImg = linkVal;
-                        break;
-                      }
-                    }
-                    const thumbField = mItem?.thumbnail;
-                    if (thumbField && typeof thumbField === "object") {
-                      const linkVal = String((thumbField as Record<string, unknown>).link || "");
-                      if (linkVal) {
-                        foundImg = linkVal;
-                        break;
-                      }
-                    }
-                  }
-                  if (!foundImg && typeof pr.thumbnail === "string" && pr.thumbnail) {
-                    foundImg = pr.thumbnail;
-                  }
-                  if (!foundImg) {
-                    const rawPrStr = JSON.stringify(pr);
-                    const imgRx = rawPrStr.match(
-                      /https:\/\/i\.ebayimg\.com\/(?:thumbs\/)?images\/g\/[A-Za-z0-9~_-]+\/s-l\d+\.(?:jpg|jpeg|png|webp)/i
-                    );
-                    if (imgRx?.[0]) foundImg = imgRx[0];
-                  }
-                  if (foundImg) {
-                    photoUrl = upgradeThumbUrl(foundImg);
-                  }
-                }
-              }
-            }
-          }
-        } catch {
-          // ignore timeout
-        }
+        return { item, keep: !isGradedOnPage };
+      } catch {
+        return { item, keep: true };
       }
-
-      // Step 3: Lightweight direct eBay HTML fallback ONLY if still missing photo or RAW check
-      if ((needPhoto && !photoUrl) || (isRaw && !shouldUseSerpProduct)) {
-        try {
-          const res = await fetch(item.url, {
-            headers: {
-              "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-              "Accept-Language": "en-US,en;q=0.9",
-            },
-            signal: AbortSignal.timeout(2200),
-          });
-          if (res.ok) {
-            const html = await res.text();
-            if (isRaw) {
-              const isGradedOnPage =
-                /Condition[\s\S]{0,160}?\bGraded\s*[-:]/i.test(html) ||
-                /"conditionDisplayName"\s*:\s*"Graded/i.test(html) ||
-                /"Graded"\s*:\s*"Yes"/i.test(html) ||
-                /Professional\s+Grader[\s\S]{0,120}?\b(PSA|BGS|CGC|SGC|ARS|AGS|ACE|TAG|CSG|GMA|HGA|Beckett)\b/i.test(
-                  html
-                );
-              if (isGradedOnPage) {
-                return { item, keep: false };
-              }
-            }
-            if (needPhoto && !photoUrl) {
-              const ogImg =
-                html.match(
-                  /<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["'](https:\/\/i\.ebayimg\.com\/[^"']+)["']/i
-                ) ||
-                html.match(
-                  /(https:\/\/i\.ebayimg\.com\/images\/g\/[A-Za-z0-9~_-]+\/s-l(?:1600|1200|800|500|400|300)\.(?:jpg|jpeg|png|webp))/i
-                );
-              if (ogImg?.[1]) {
-                photoUrl = upgradeThumbUrl(ogImg[1]);
-              }
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      return {
-        item: photoUrl ? { ...item, imageUrl: photoUrl } : item,
-        keep: true,
-      };
     })
   );
 
-  const kept = checks.filter((c) => c.keep).map((c) => c.item);
-
-  // Cross-item anti-redirect guard: if eBay redirected multiple DIFFERENT sold itemIds to the exact same photo URL,
-  // strip that redirected duplicate imageUrl so we NEVER show a fake/wrong photo on multiple rows!
-  if (fetchPhotos) {
-    const imgCounts = new Map<string, Set<string>>();
-    for (const it of kept) {
-      if (!it.imageUrl) continue;
-      const idKey = extractEbayItemId(it.url) || it.id;
-      const set = imgCounts.get(it.imageUrl) || new Set<string>();
-      set.add(idKey);
-      imgCounts.set(it.imageUrl, set);
-    }
-    for (let i = 0; i < kept.length; i++) {
-      const img = kept[i].imageUrl;
-      if (img && (imgCounts.get(img)?.size || 0) >= 2) {
-        kept[i] = { ...kept[i], imageUrl: "" };
-      }
-    }
-  }
-
-  return [...kept, ...rest];
+  return [...checks.filter((c) => c.keep).map((c) => c.item), ...rest];
 }
 
 // Extract real historical price chart points from PriceCharting's embedded VGPC.chart_data
@@ -2601,8 +2430,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v23 so eBay redirect-duplicate Sold photos are stripped immediately
-  const cacheKey = `v23|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v24 (fast icon-only List Sold, zero extra SerpApi ebay_product quota usage)
+  const cacheKey = `v24|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
@@ -2769,15 +2598,13 @@ export async function GET(req: NextRequest) {
     gradePrices
   ).sort((a, b) => a.price - b.price);
 
-  // Run fast parallel eBay item-page enricher:
-  // - Always fetch each eBay SOLD item's own real unique photo (up to 15 newest sold items)
-  // - For RAW: also strip hidden graded slabs (e.g. "Graded - AGS 8", "PSA 3") on both Sold & Listings
-  const [liveEbaySold, liveEbayListings] = await Promise.all([
-    enrichAndVerifyEbayItems(rawFilteredEbaySold, parsedGradeForUrl.isRaw, true, 15),
-    parsedGradeForUrl.isRaw
-      ? enrichAndVerifyEbayItems(rawFilteredEbayListings, true, false, 8)
-      : Promise.resolve(rawFilteredEbayListings),
-  ]);
+  // Zero-credit RAW hidden-slab check on top eBay items (no extra SerpApi ebay_product calls!)
+  const [liveEbaySold, liveEbayListings] = parsedGradeForUrl.isRaw
+    ? await Promise.all([
+        verifyRawEbayItemsNotGraded(rawFilteredEbaySold, 6),
+        verifyRawEbayItemsNotGraded(rawFilteredEbayListings, 8),
+      ])
+    : [rawFilteredEbaySold, rawFilteredEbayListings];
 
   // 3. Assemble SNKRDUNK Sold & Active Listings (JP only, outlier-protected)
   const snkrdunkSold =

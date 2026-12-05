@@ -2002,7 +2002,7 @@ export default function TCGVaultApp() {
                           key={h.id || idx}
                           className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50 transition"
                         >
-                          {h.imageUrl ? (
+                          {h.listingType === "LISTING" && h.imageUrl ? (
                             <button
                               type="button"
                               onClick={() => setZoomedImg(upgradeCardImage(h.imageUrl))}
