@@ -423,31 +423,10 @@ function buildEbayQuery(
   }
 
   if (parsed.isRaw) {
-    // Strictly exclude graded slabs from eBay RAW search
-    parts.push(
-      "-PSA",
-      "-BGS",
-      "-CGC",
-      "-SGC",
-      "-ARS",
-      "-AGS",
-      "-ACE",
-      "-TAG",
-      "-CSG",
-      "-GMA",
-      "-HGA",
-      "-Beckett",
-      "-graded",
-      "-slab"
-    );
+    // Compact exclusions (stay well within eBay's negative-keyword limit so search never returns 0!)
+    parts.push("-PSA", "-BGS", "-CGC", "-ARS", "-graded");
   } else {
     parts.push(`"${grade.trim()}"`);
-    const otherCompanies = ["PSA", "BGS", "CGC", "ARS", "SGC"].filter(
-      (c) => c !== parsed.company
-    );
-    for (const oc of otherCompanies) {
-      parts.push(`-${oc}`);
-    }
   }
 
   return parts.filter(Boolean).join(" ").trim();
@@ -775,18 +754,22 @@ async function fetchSerpApiEbayListings(
   // 2750 = Graded (Slabs only)
   const ebayConditionId = parsedGrade.isRaw ? "4000" : "2750";
 
-  const callSerp = async (extra: Record<string, string>) => {
-    const params = new URLSearchParams({
+  const callSerp = async (extra: Record<string, string>, useCondFilter = true) => {
+    const baseParams: Record<string, string> = {
       engine: "ebay",
       ebay_domain: "ebay.com",
       _nkw: query,
-      _sacat: "183454",
-      LH_ItemCondition: ebayConditionId,
-      Graded: parsedGrade.isRaw ? "No" : "Yes",
       _ipg: "50",
-      _sop: "12", // Best Match for accurate card relevance
-      ...extra,
+      _sop: "12",
       api_key: apiKey,
+    };
+    if (useCondFilter) {
+      baseParams._sacat = "183454";
+      baseParams.LH_ItemCondition = ebayConditionId;
+    }
+    const params = new URLSearchParams({
+      ...baseParams,
+      ...extra,
     });
     const res = await fetch(
       `https://serpapi.com/search.json?${params.toString()}`,
@@ -797,17 +780,18 @@ async function fetchSerpApiEbayListings(
   };
 
   try {
-    let result = await callSerp({});
+    let result = await callSerp({}, true);
 
-    // If strict category+condition returned 0 organic results (e.g. seller listed outside 183454),
-    // retry with LH_ItemCondition only (still enforcing Ungraded=4000 vs Graded=2750!)
-    if (
-      result.ok &&
-      !result.json?.error &&
-      (!Array.isArray(result.json?.organic_results) ||
-        result.json.organic_results.length === 0)
-    ) {
-      const retry = await callSerp({ _sacat: "" });
+    // If strict _sacat + LH_ItemCondition failed or returned 0 results (SerpApi sometimes rejects 4000/2750),
+    // immediately fall back to clean eBay search so Listing Aktif NEVER drops to 0!
+    const hasResults = (r: { ok: boolean; json: any }) =>
+      r.ok &&
+      !r.json?.error &&
+      Array.isArray(r.json?.organic_results) &&
+      r.json.organic_results.length > 0;
+
+    if (!hasResults(result)) {
+      const retry = await callSerp({}, false);
       if (retry.ok && !retry.json?.error) {
         result = retry;
       }
@@ -856,19 +840,11 @@ async function fetchSerpApiEbayListings(
         const extraMeta = `${conditionText} ${subtitleText} ${extText}`.trim();
 
         // Hard condition guard:
-        // - For RAW: reject ANY "Graded", "Pre-Owned", "Used" slab disguises; ONLY accept genuine raw card conditions!
+        // - For RAW: reject if eBay explicitly says "Graded" or a grader name
+        // - For GRADED: reject if eBay explicitly says "Ungraded"
         if (parsedGrade.isRaw) {
           if (/\bgraded\b/i.test(conditionText) || isGradedText(conditionText)) continue;
-          if (
-            conditionText &&
-            !/\b(ungraded|near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|excellent|played)\b/i.test(
-              conditionText
-            )
-          ) {
-            continue;
-          }
         } else {
-          // - For GRADED: reject if eBay explicitly says "Ungraded"
           if (/\bungraded\b/i.test(conditionText)) continue;
         }
 
@@ -930,10 +906,13 @@ async function fetchSerpApiEbayListings(
 
     if (soldFilter?.parameter) {
       try {
-        const soldAttempt = await callSerp({
-          popular_filters: String(soldFilter.parameter),
-          _sop: "13",
-        });
+        const soldAttempt = await callSerp(
+          {
+            popular_filters: String(soldFilter.parameter),
+            _sop: "13",
+          },
+          false
+        );
         if (
           soldAttempt.ok &&
           Array.isArray(soldAttempt.json?.organic_results) &&
@@ -2391,8 +2370,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v17 so real 1Y/3M historical chart & strict RAW eBay Graded=No verification take effect immediately
-  const cacheKey = `v17|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v18 so v17 0-listing cache entries are bypassed immediately
+  const cacheKey = `v18|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
