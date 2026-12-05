@@ -875,32 +875,6 @@ export default function TCGVaultApp() {
       ? marketData?.tcgplayerTop3 || []
       : marketData?.ebayTop3 || [];
 
-  const chartAnchor = soldMarketPrice > 0 ? soldMarketPrice : (marketData?.marketPriceIdr || fallbackGradePrice);
-  const rawSeries = marketData?.chartSeries?.[chartRange] || marketData?.chartPoints;
-  const chartPts =
-    rawSeries && chartAnchor > 0 && marketData?.marketPriceIdr > 0 && chartAnchor !== marketData.marketPriceIdr
-      ? rawSeries.map((pt: any) => ({
-          ...pt,
-          price: Math.round(pt.price * (chartAnchor / marketData.marketPriceIdr)),
-        }))
-      : rawSeries || [
-    { month: "Jun", price: Math.round(chartAnchor * 0.85) },
-    { month: "Jul", price: Math.round(chartAnchor * 0.89) },
-    { month: "Agu", price: Math.round(chartAnchor * 0.92) },
-    { month: "Sep", price: Math.round(chartAnchor * 0.9) },
-    { month: "Okt", price: Math.round(chartAnchor * 0.95) },
-    { month: "Nov", price: Math.round(chartAnchor * 0.98) },
-    { month: "Des", price: chartAnchor },
-  ];
-  const maxChartP = Math.max(...chartPts.map((p: any) => p.price), 1);
-  const minChartP = Math.min(...chartPts.map((p: any) => p.price)) * 0.9;
-  const svgPoints = chartPts.map((p: any, i: number) => {
-    const x = 14 + i * (272 / Math.max(1, chartPts.length - 1));
-    const y = 94 - ((p.price - minChartP) / Math.max(1, maxChartP - minChartP)) * 78;
-    return { x, y, ...p };
-  });
-  const polylineStr = svgPoints.map((pt: any) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
-
   const sortMarketList = (list: any[], defaultMode: "SOLD" | "LISTING") =>
     [...list].sort((a: any, b: any) => {
       if (detailSort === "HIGHEST") return b.price - a.price;
@@ -931,6 +905,171 @@ export default function TCGVaultApp() {
 
   const filteredMarketHistory =
     detailListMode === "LISTING" ? filteredActiveListings : filteredSoldHistory;
+
+  // Build reactive live chart directly from actual Sold + Active Listing transactions up to TODAY (WIB)
+  const formatWibLabel = (ts: number, showYear = false) => {
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleDateString("id-ID", {
+      day: "numeric",
+      month: "short",
+      ...(showYear ? { year: "2-digit" as const } : {}),
+      timeZone: "Asia/Jakarta",
+    });
+  };
+
+  const nowTs = Date.now();
+  const todayWibKey = new Date(nowTs).toLocaleDateString("en-CA", {
+    timeZone: "Asia/Jakarta",
+  });
+  const todayWibLabel = formatWibLabel(nowTs, false);
+  const windowDays = chartRange === "1M" ? 30 : chartRange === "3M" ? 90 : 365;
+  const cutoffTs = nowTs - windowDays * 86_400_000;
+
+  const chartPts: { month: string; price: number; tag?: string; dateKey?: string }[] = (() => {
+    if (detailSource === "COLLECTR") {
+      const p = marketData?.collectrMarketIdr || soldMarketPrice;
+      if (!p) return [];
+      const prevTs = nowTs - Math.round(windowDays / 2) * 86_400_000;
+      return [
+        { month: formatWibLabel(prevTs), price: p, tag: "Collectr" },
+        { month: todayWibLabel, price: p, tag: "Hari Ini" },
+      ];
+    }
+
+    // Mode LISTING AKTIF: plot live active listings (sorted low -> high / chronological)
+    if (detailListMode === "LISTING") {
+      const liveLists = [...filteredActiveListings]
+        .filter((l: any) => Number(l.price) > 0)
+        .sort((a: any, b: any) => a.price - b.price);
+      if (liveLists.length === 0) return [];
+      if (liveLists.length === 1) {
+        return [
+          { month: "Listing #1", price: liveLists[0].price, tag: "Listing Aktif" },
+          { month: todayWibLabel, price: liveLists[0].price, tag: "Hari Ini" },
+        ];
+      }
+      const sampled = liveLists.slice(0, 8);
+      return sampled.map((item: any, idx: number) => ({
+        month: idx === sampled.length - 1 ? todayWibLabel : `List #${idx + 1}`,
+        price: item.price,
+        tag: item.condition ? `Listing (${item.condition})` : "Listing Aktif",
+      }));
+    }
+
+    // Mode LIST SOLD: plot actual Sold transactions chronologically + update today's WIB point from latest Sold / Listing!
+    const validSold = [...filteredSoldHistory]
+      .filter((s: any) => Number(s.price) > 0)
+      .sort((a: any, b: any) => (a.sortTs || 0) - (b.sortTs || 0));
+
+    const inWindowSold = validSold.filter((s: any) => (s.sortTs || 0) >= cutoffTs);
+    const chosenSold = inWindowSold.length > 0 ? inWindowSold : validSold.slice(-8);
+
+    const byDate = new Map<string, { ts: number; prices: number[] }>();
+    for (const item of chosenSold) {
+      const ts = item.sortTs || new Date(item.date || nowTs).getTime() || nowTs;
+      const key = item.date || new Date(ts).toISOString().slice(0, 10);
+      const existing = byDate.get(key);
+      if (existing) {
+        existing.prices.push(item.price);
+        if (ts > existing.ts) existing.ts = ts;
+      } else {
+        byDate.set(key, { ts, prices: [item.price] });
+      }
+    }
+
+    const showYear =
+      chosenSold.length > 0 &&
+      nowTs - (chosenSold[0].sortTs || nowTs) > 330 * 86_400_000;
+
+    const pts: { month: string; price: number; tag?: string; dateKey?: string; ts: number }[] =
+      Array.from(byDate.entries())
+        .map(([dateKey, entry]) => {
+          const sortedP = [...entry.prices].sort((a, b) => a - b);
+          const med = sortedP[Math.floor(sortedP.length / 2)];
+          return {
+            dateKey,
+            ts: entry.ts,
+            month: formatWibLabel(entry.ts, showYear && dateKey !== todayWibKey),
+            price: Math.round(med),
+            tag: entry.prices.length > 1 ? `Sold (${entry.prices.length}x)` : "Sold",
+          };
+        })
+        .sort((a, b) => a.ts - b.ts)
+        .slice(-7);
+
+    // Always keep chart updated to TODAY (WIB) using latest Sold median or latest Active Listing
+    const liveListingRef =
+      filteredActiveListings.length > 0
+        ? filteredActiveListings[0].price
+        : 0;
+    const todayPrice =
+      soldMarketPrice > 0
+        ? soldMarketPrice
+        : liveListingRef > 0
+        ? liveListingRef
+        : pts[pts.length - 1]?.price || 0;
+
+    if (todayPrice > 0) {
+      const lastPt = pts[pts.length - 1];
+      if (!lastPt || lastPt.dateKey !== todayWibKey) {
+        pts.push({
+          dateKey: todayWibKey,
+          ts: nowTs,
+          month: todayWibLabel,
+          price: todayPrice,
+          tag:
+            soldMarketPrice > 0
+              ? "Hari Ini (Median)"
+              : "Hari Ini (Listing)",
+        });
+      }
+    }
+
+    // If only 1 point exists (e.g. only today's anchor), add a start-of-window baseline point
+    if (pts.length === 1 && todayPrice > 0) {
+      const startTs = nowTs - windowDays * 86_400_000;
+      pts.unshift({
+        dateKey: new Date(startTs).toISOString().slice(0, 10),
+        ts: startTs,
+        month: formatWibLabel(startTs),
+        price: todayPrice,
+        tag: "Acuan Pasar",
+      });
+    }
+
+    return pts.map(({ month, price, tag, dateKey }) => ({
+      month,
+      price,
+      tag,
+      dateKey,
+    }));
+  })();
+
+  const chartPricesOnly = chartPts.map((p) => p.price).filter((v) => v > 0);
+  const rawMaxP = chartPricesOnly.length > 0 ? Math.max(...chartPricesOnly) : 1;
+  const rawMinP = chartPricesOnly.length > 0 ? Math.min(...chartPricesOnly) : 0;
+  const priceSpread = rawMaxP - rawMinP;
+  const maxChartP = priceSpread > 0 ? rawMaxP + priceSpread * 0.12 : rawMaxP * 1.1;
+  const minChartP = priceSpread > 0 ? Math.max(0, rawMinP - priceSpread * 0.18) : rawMinP * 0.85;
+
+  const svgPoints = chartPts.map((p, i) => {
+    const xPct =
+      chartPts.length <= 1
+        ? 50
+        : 5 + (i / (chartPts.length - 1)) * 90;
+    const yPct =
+      86 -
+      ((p.price - minChartP) / Math.max(1, maxChartP - minChartP)) * 70;
+    return { xPct, yPct, ...p };
+  });
+  const polylineStr = svgPoints
+    .map((pt) => `${pt.xPct.toFixed(2)},${pt.yPct.toFixed(2)}`)
+    .join(" ");
+  const polygonStr =
+    svgPoints.length >= 2
+      ? `${svgPoints[0].xPct.toFixed(2)},94 ${polylineStr} ${svgPoints[svgPoints.length - 1].xPct.toFixed(2)},94`
+      : "";
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -1315,9 +1454,10 @@ export default function TCGVaultApp() {
                   <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
                     {DETAIL_GRADES.map((g) => {
                       const rawBase = marketData?.gradePrices?.RAW || detailCard.rawPrice || detailCard.targetPrice || 85000;
+                      const primaryGradeSold = marketData?.platformMedians?.EBAY || marketData?.marketPriceIdr || 0;
                       const estPrice =
-                        detailGrade === g.id && activeMarketPrice > 0
-                          ? activeMarketPrice
+                        detailGrade === g.id && primaryGradeSold > 0
+                          ? primaryGradeSold
                           : marketData?.gradePrices?.[g.id] || getPriceForGrade(rawBase, g.id);
                       return (
                         <button
@@ -1465,16 +1605,27 @@ export default function TCGVaultApp() {
                   )}
                 </div>
 
-                {/* Grafik Tren Harga Interaktif (1M / 3M / 1Y) */}
+                {/* Grafik Tren Harga Interaktif — Real Transaksi Sold & Listing s/d Hari Ini (WIB) */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-4">
                   <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
                     <div>
-                      <span className="text-xs font-extrabold text-slate-900">Grafik Tren Harga ({detailGrade})</span>
+                      <span className="text-xs font-extrabold text-slate-900">
+                        Grafik {detailListMode === "LISTING" ? "Listing Aktif" : "Tren Harga"} ({detailGrade})
+                      </span>
                       <span className="ml-2 text-xs font-extrabold text-amber-600">
                         {hoveredChartIdx !== null && svgPoints[hoveredChartIdx]
                           ? `${formatIDR(svgPoints[hoveredChartIdx].price)} (${svgPoints[hoveredChartIdx].month})`
-                          : formatIDR(activeMarketPrice)}
+                          : activeMarketPrice > 0
+                          ? formatIDR(activeMarketPrice)
+                          : "-"}
                       </span>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        {detailListMode === "LISTING"
+                          ? `Update live dari ${filteredActiveListings.length} listing aktif · ${todayWibLabel}`
+                          : filteredSoldHistory.length > 0
+                          ? `Update live dari ${filteredSoldHistory.length} transaksi sold · s/d ${todayWibLabel}`
+                          : `Acuan pasar terkini · s/d ${todayWibLabel}`}
+                      </div>
                     </div>
                     <div className="flex gap-1 bg-slate-100 p-1 rounded-lg">
                       {(
@@ -1497,81 +1648,114 @@ export default function TCGVaultApp() {
                       ))}
                     </div>
                   </div>
-                  <div className="relative select-none" onMouseLeave={() => setHoveredChartIdx(null)}>
-                    {hoveredChartIdx !== null && svgPoints[hoveredChartIdx] && (() => {
-                      const activePt = svgPoints[hoveredChartIdx];
-                      const pctLeft = Math.min(84, Math.max(16, (activePt.x / 300) * 100));
-                      return (
-                        <div
-                          style={{ left: `${pctLeft}%` }}
-                          className="pointer-events-none absolute -top-2 z-10 -translate-x-1/2 rounded-xl bg-slate-900 px-2.5 py-1.5 text-center text-white shadow-lg"
-                        >
-                          <div className="text-[9px] font-semibold text-slate-300">{activePt.month}</div>
-                          <div className="text-[11px] font-extrabold text-amber-400 whitespace-nowrap">
-                            {formatIDR(activePt.price)}
-                          </div>
-                        </div>
-                      );
-                    })()}
-                    <svg viewBox="0 0 300 110" className="w-full h-40 overflow-visible">
-                      <defs>
-                        <linearGradient id="goldFillV3" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#eab308" stopOpacity="0.35" />
-                          <stop offset="100%" stopColor="#eab308" stopOpacity="0" />
-                        </linearGradient>
-                      </defs>
-                      <line x1="10" y1="25" x2="290" y2="25" stroke="#f1f5f9" strokeWidth="1" />
-                      <line x1="10" y1="60" x2="290" y2="60" stroke="#f1f5f9" strokeWidth="1" />
-                      <line x1="10" y1="95" x2="290" y2="95" stroke="#e2e8f0" strokeWidth="1" />
-                      <polygon points={`14,98 ${polylineStr} 286,98`} fill="url(#goldFillV3)" />
-                      <polyline fill="none" stroke="#eab308" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" points={polylineStr} />
-                      {hoveredChartIdx !== null && svgPoints[hoveredChartIdx] && (
-                        <line
-                          x1={svgPoints[hoveredChartIdx].x}
-                          y1="12"
-                          x2={svgPoints[hoveredChartIdx].x}
-                          y2="96"
-                          stroke="#94a3b8"
-                          strokeWidth="1"
-                          strokeDasharray="3 3"
-                        />
-                      )}
-                      {svgPoints.map((pt: any, i: number) => {
-                        const isActive = hoveredChartIdx === i;
-                        return (
-                          <g
-                            key={i}
-                            className="cursor-pointer"
-                            onMouseEnter={() => setHoveredChartIdx(i)}
-                            onClick={() => setHoveredChartIdx(i)}
-                            onTouchStart={() => setHoveredChartIdx(i)}
-                          >
-                            <circle cx={pt.x} cy={pt.y} r="13" fill="transparent" />
-                            <circle
-                              cx={pt.x}
-                              cy={pt.y}
-                              r={isActive ? "5.5" : "3.5"}
-                              fill={isActive ? "#0f172a" : "#eab308"}
-                              stroke={isActive ? "#eab308" : "#ffffff"}
-                              strokeWidth={isActive ? "2.5" : "1.5"}
-                            />
-                          </g>
-                        );
-                      })}
-                    </svg>
-                  </div>
-                  <div className="flex justify-between text-[10px] font-semibold text-slate-400 px-2 mt-1">
-                    {chartPts.map((p: any, idx: number) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => setHoveredChartIdx(idx)}
-                        className={`transition ${hoveredChartIdx === idx ? "text-slate-900 font-extrabold" : "hover:text-slate-600"}`}
+                  {svgPoints.length < 2 ? (
+                    <div className="h-36 flex items-center justify-center text-xs text-slate-400 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                      Belum ada cukup data transaksi live untuk menampilkan grafik.
+                    </div>
+                  ) : (
+                    <>
+                      <div
+                        className="relative h-40 w-full select-none"
+                        onMouseLeave={() => setHoveredChartIdx(null)}
                       >
-                        {p.month}
-                      </button>
-                    ))}
-                  </div>
+                        {hoveredChartIdx !== null && svgPoints[hoveredChartIdx] && (() => {
+                          const activePt = svgPoints[hoveredChartIdx];
+                          const pctLeft = Math.min(84, Math.max(16, activePt.xPct));
+                          return (
+                            <div
+                              style={{ left: `${pctLeft}%` }}
+                              className="pointer-events-none absolute -top-2 z-20 -translate-x-1/2 rounded-xl bg-slate-900 px-2.5 py-1.5 text-center text-white shadow-lg"
+                            >
+                              <div className="text-[9px] font-semibold text-slate-300">
+                                {activePt.month}{activePt.tag ? ` · ${activePt.tag}` : ""}
+                              </div>
+                              <div className="text-[11px] font-extrabold text-amber-400 whitespace-nowrap">
+                                {formatIDR(activePt.price)}
+                              </div>
+                            </div>
+                          );
+                        })()}
+                        <svg
+                          viewBox="0 0 100 100"
+                          preserveAspectRatio="none"
+                          className="w-full h-full overflow-visible"
+                        >
+                          <defs>
+                            <linearGradient id="goldFillV3" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor="#eab308" stopOpacity="0.32" />
+                              <stop offset="100%" stopColor="#eab308" stopOpacity="0" />
+                            </linearGradient>
+                          </defs>
+                          <line x1="2" y1="20" x2="98" y2="20" stroke="#f1f5f9" strokeWidth="1" vectorEffect="non-scaling-stroke" />
+                          <line x1="2" y1="54" x2="98" y2="54" stroke="#f1f5f9" strokeWidth="1" vectorEffect="non-scaling-stroke" />
+                          <line x1="2" y1="90" x2="98" y2="90" stroke="#e2e8f0" strokeWidth="1" vectorEffect="non-scaling-stroke" />
+                          {polygonStr && <polygon points={polygonStr} fill="url(#goldFillV3)" />}
+                          <polyline
+                            fill="none"
+                            stroke="#eab308"
+                            strokeWidth="2.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            vectorEffect="non-scaling-stroke"
+                            points={polylineStr}
+                          />
+                          {hoveredChartIdx !== null && svgPoints[hoveredChartIdx] && (
+                            <line
+                              x1={svgPoints[hoveredChartIdx].xPct}
+                              y1="10"
+                              x2={svgPoints[hoveredChartIdx].xPct}
+                              y2="92"
+                              stroke="#94a3b8"
+                              strokeWidth="1"
+                              strokeDasharray="3 3"
+                              vectorEffect="non-scaling-stroke"
+                            />
+                          )}
+                        </svg>
+                        {/* Interactive dots aligned pixel-for-pixel with SVG coordinates & X-axis labels */}
+                        {svgPoints.map((pt, i) => {
+                          const isActive = hoveredChartIdx === i;
+                          return (
+                            <button
+                              key={i}
+                              type="button"
+                              aria-label={`${pt.month}: ${formatIDR(pt.price)}`}
+                              onMouseEnter={() => setHoveredChartIdx(i)}
+                              onClick={() => setHoveredChartIdx(i)}
+                              onTouchStart={() => setHoveredChartIdx(i)}
+                              style={{ left: `${pt.xPct}%`, top: `${pt.yPct}%` }}
+                              className="absolute -translate-x-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center cursor-pointer z-10 focus:outline-none"
+                            >
+                              <span
+                                className={`block rounded-full transition-all ${
+                                  isActive
+                                    ? "w-3.5 h-3.5 bg-slate-900 border-2 border-amber-400 shadow"
+                                    : "w-2.5 h-2.5 bg-amber-500 border-2 border-white shadow-xs"
+                                }`}
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="relative h-5 mt-1">
+                        {svgPoints.map((p, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => setHoveredChartIdx(idx)}
+                            style={{ left: `${p.xPct}%` }}
+                            className={`absolute -translate-x-1/2 whitespace-nowrap text-[10px] font-semibold transition ${
+                              hoveredChartIdx === idx
+                                ? "text-slate-900 font-extrabold"
+                                : "text-slate-400 hover:text-slate-600"
+                            }`}
+                          >
+                            {p.month}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 {/* Filter Sumber + Last Sold Aktual */}

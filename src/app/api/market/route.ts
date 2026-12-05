@@ -1302,23 +1302,13 @@ async function fetchRealSnkrdunkData(
     }
   }
 
-  // Step B: SerpApi Google search on site:snkrdunk.com (bypasses Cloudflare on Vercel!)
-  const serpVerifiedListings: HistoryItem[] = [];
-  const serpVerifiedSold: HistoryItem[] = [];
-  if (process.env.SERPAPI_KEY) {
-    const parsedTarget = parseTargetGrade(grade);
+  // Step B: SerpApi Google search on site:snkrdunk.com ONLY to discover the exact verified product URL (apparelId).
+  // NEVER extract stale/unverified Google snippet prices — those often reflect old cached prices or Condition C/D items.
+  if (!apparelId && process.env.SERPAPI_KEY) {
     const cleanNumForSearch = cleanNum || shortNum;
     const googleQueries: string[] = [
-      [
-        "site:snkrdunk.com",
-        englishBaseName,
-        cleanNumForSearch,
-        !parsedTarget.isRaw ? `"${grade}"` : "",
-      ]
-        .filter(Boolean)
-        .join(" "),
+      ["site:snkrdunk.com", englishBaseName, cleanNumForSearch].filter(Boolean).join(" "),
     ];
-    // Secondary query using JP name or card code if English name differs on SNKRDUNK JP pages
     if (
       (rawJpName && rawJpName !== englishBaseName) ||
       (cleanNumForSearch && cleanNumForSearch.includes("-"))
@@ -1328,56 +1318,20 @@ async function fetchRealSnkrdunkData(
           "site:snkrdunk.com",
           rawJpName !== englishBaseName ? rawJpName : cleanNumForSearch,
           cleanNumForSearch,
-          !parsedTarget.isRaw ? grade : "",
         ]
           .filter(Boolean)
           .join(" ")
       );
     }
 
-    const extractSerpGooglePriceIdr = (
-      r: Record<string, unknown>,
-      combinedText: string
-    ): number => {
-      // 1. Check SerpApi structured rich_snippet price first
-      const rich = r.rich_snippet as Record<string, Record<string, Record<string, unknown>>> | undefined;
-      const extTop = rich?.top?.detected_extensions;
-      const extBot = rich?.bottom?.detected_extensions;
-      const extPrice = Number(extTop?.price || extBot?.price || 0);
-      const extCurr = String(extTop?.currency || extBot?.currency || "").toUpperCase();
-      if (extPrice > 0) {
-        if (extCurr === "JPY" || extCurr === "¥" || extPrice >= 500) {
-          return Math.round(extPrice * jpyToIdr);
-        }
-        if (extPrice >= 3) {
-          return Math.round(extPrice * usdToIdr);
-        }
-      }
-
-      // 2. Parse explicit price in title/snippet (US $XX, $XX, ¥XX,XXX, XX,XXX円)
-      const usdM = combinedText.match(/(?:US\s*)?\$([0-9,]+(?:\.[0-9]{1,2})?)/i);
-      const jpyM =
-        combinedText.match(/(?:¥|JPY\s*)([0-9,]{3,9})/i) ||
-        combinedText.match(/([0-9,]{3,9})\s*円/);
-      if (usdM) {
-        const usd = Number(usdM[1].replace(/,/g, ""));
-        if (usd >= 3) return Math.round(usd * usdToIdr);
-      }
-      if (jpyM) {
-        const jpy = Number(jpyM[1].replace(/,/g, ""));
-        if (jpy >= 500) return Math.round(jpy * jpyToIdr);
-      }
-      return 0;
-    };
-
     const seenLinks = new Set<string>();
     for (const qStr of googleQueries) {
-      if (serpVerifiedListings.length >= 6 && apparelId) break;
+      if (apparelId && bestScore >= 120) break;
       try {
         const params = new URLSearchParams({
           engine: "google",
           q: qStr,
-          num: "10",
+          num: "8",
           api_key: process.env.SERPAPI_KEY,
         });
         const res = await fetch(
@@ -1387,7 +1341,6 @@ async function fetchRealSnkrdunkData(
         if (!res.ok) continue;
         const json = await res.json();
         const org = Array.isArray(json?.organic_results) ? json.organic_results : [];
-        const now = Date.now();
 
         for (let i = 0; i < org.length; i++) {
           const r = org[i] as Record<string, unknown>;
@@ -1408,46 +1361,15 @@ async function fetchRealSnkrdunkData(
             cleanNum,
             setCode
           );
-          if (candScore < 35) continue; // Reject unrelated cards / boxes
+          if (candScore < 50) continue;
 
           const idM = link.match(/snkrdunk\.com\/(?:en\/)?(?:apparels|products|trading-cards)\/(\d+)/i);
           if (idM && candScore > bestScore) {
             bestScore = candScore;
             apparelId = idM[1];
             if (cleanT) apparelTitle = cleanT;
-          }
-
-          const combinedText = `${cleanT} ${snippetRaw}`;
-          // Strict grade check:
-          // - RAW: reject snippets that mention graded slabs (PSA/BGS/CGC/ARS)
-          // - Graded: require exact grade match (e.g. PSA 10)
-          if (!matchesExactGrade(combinedText, grade)) continue;
-
-          const idrPrice = extractSerpGooglePriceIdr(r, combinedText);
-          if (idrPrice > 0) {
-            const ts = now - serpVerifiedListings.length * 86400000;
-            const looksSold = /\b(sold|traded|trading\s*history|last\s*sale)\b|取引履歴|売買履歴/i.test(
-              snippetRaw
-            );
-            const entry: HistoryItem = {
-              id: `snkr-serp-${serpVerifiedListings.length + serpVerifiedSold.length}-${idM?.[1] || i}`,
-              source: "SNKRDUNK",
-              listingType: looksSold ? "SOLD" : "LISTING",
-              title: `${cleanT} (${parsedTarget.isRaw ? "RAW" : grade})`,
-              price: idrPrice,
-              grade,
-              condition: parsedTarget.isRaw ? "Ungraded" : grade,
-              date: new Date(ts).toISOString().slice(0, 10),
-              time: looksSold ? "SNKRDUNK Sold" : "SNKRDUNK Ask",
-              sortTs: ts,
-              url: link,
-              imageUrl: String(r.thumbnail || apparelThumb || ""),
-              isLive: true,
-            };
-            if (looksSold) {
-              serpVerifiedSold.push(entry);
-            } else {
-              serpVerifiedListings.push(entry);
+            if (typeof r.thumbnail === "string" && r.thumbnail) {
+              apparelThumb = r.thumbnail;
             }
           }
         }
@@ -1462,18 +1384,20 @@ async function fetchRealSnkrdunkData(
     : defaultSearchUrl;
 
   if (!apparelId) {
-    return { sold: serpVerifiedSold, listings: serpVerifiedListings, productUrl };
+    return { sold: [], listings: [], productUrl };
   }
 
   let soldSales: HistoryItem[] = [];
   let activeListings: HistoryItem[] = [];
 
-  // Step C: Fetch SNKRDUNK trading-histories (Sold) AND used-items (Active Listings) JSON APIs in parallel
+  // Step C: Fetch real SNKRDUNK trading/sales histories (Sold) AND used-items (Active Listings) JSON APIs in parallel
   const [histAttempt, listAttempt] = await Promise.all([
     (async () => {
       const endpoints = [
         `https://snkrdunk.com/v1/apparels/${apparelId}/trading-histories?perPage=40&page=1`,
         `https://snkrdunk.com/en/v1/apparels/${apparelId}/trading-histories?perPage=40&page=1`,
+        `https://snkrdunk.com/v1/apparels/${apparelId}/sales-histories?perPage=40&page=1`,
+        `https://snkrdunk.com/en/v1/apparels/${apparelId}/sales-histories?perPage=40&page=1`,
       ];
       for (const hUrl of endpoints) {
         try {
@@ -1684,8 +1608,8 @@ async function fetchRealSnkrdunkData(
   }
 
   return {
-    sold: soldSales.length > 0 ? soldSales : serpVerifiedSold,
-    listings: activeListings.length > 0 ? activeListings : serpVerifiedListings,
+    sold: soldSales,
+    listings: activeListings,
     productUrl,
   };
 }
@@ -2191,34 +2115,110 @@ async function fetchPriceChartingData(
   }
 }
 
-function buildChartSeries(anchorIdr: number, seed: number) {
+function formatLabelWib(ts: number, mode: "day" | "month"): string {
+  const d = new Date(ts);
+  if (mode === "month") {
+    return d.toLocaleDateString("id-ID", {
+      month: "short",
+      year: "2-digit",
+      timeZone: "Asia/Jakarta",
+    });
+  }
+  return d.toLocaleDateString("id-ID", {
+    day: "numeric",
+    month: "short",
+    timeZone: "Asia/Jakarta",
+  });
+}
+
+function buildRealChartSeries(
+  soldItems: HistoryItem[],
+  listingItems: HistoryItem[],
+  anchorIdr: number
+) {
   const now = Date.now();
-  const makeSeries = (
-    count: number,
-    stepDays: number,
-    offset: number,
-    fmt: "day" | "month"
-  ) => {
-    const pts: { month: string; price: number }[] = [];
-    for (let i = count - 1; i >= 0; i--) {
-      const d = new Date(now - i * 86400000 * stepDays);
-      const label =
-        fmt === "month"
-          ? d.toLocaleDateString("id-ID", { month: "short" })
-          : d.toLocaleDateString("id-ID", { day: "numeric", month: "short" });
-      const factor = i === 0 ? 1 : 0.86 + seededRand(seed, i + offset) * 0.26;
-      pts.push({
-        month: label,
-        price: Math.round(anchorIdr * factor),
+  const todayStrWib = new Date(now).toLocaleDateString("en-CA", {
+    timeZone: "Asia/Jakarta",
+  }); // YYYY-MM-DD in WIB
+
+  const buildForWindow = (days: number, mode: "day" | "month") => {
+    const cutoff = now - days * 86_400_000;
+    const byDate = new Map<string, { ts: number; prices: number[] }>();
+
+    const inWindowSold = soldItems.filter((it) => it.price > 0 && it.sortTs >= cutoff);
+    const sourceSold =
+      inWindowSold.length > 0
+        ? inWindowSold
+        : [...soldItems]
+            .filter((it) => it.price > 0)
+            .sort((a, b) => b.sortTs - a.sortTs)
+            .slice(0, 8);
+
+    for (const it of sourceSold) {
+      const key = it.date || new Date(it.sortTs).toISOString().slice(0, 10);
+      const cur = byDate.get(key);
+      if (cur) {
+        cur.prices.push(it.price);
+        if (it.sortTs > cur.ts) cur.ts = it.sortTs;
+      } else {
+        byDate.set(key, { ts: it.sortTs, prices: [it.price] });
+      }
+    }
+
+    const pts = Array.from(byDate.entries())
+      .map(([dateKey, entry]) => ({
+        dateKey,
+        ts: entry.ts,
+        month: formatLabelWib(entry.ts, mode),
+        price: medianOf(entry.prices),
+        kind: "SOLD" as const,
+      }))
+      .sort((a, b) => a.ts - b.ts);
+
+    // Always append today's WIB live point (updated from latest sold median or active listings)
+    const liveTodayPrice =
+      anchorIdr > 0
+        ? anchorIdr
+        : listingItems.length > 0
+        ? medianOf(listingItems.slice(0, 5).map((l) => l.price))
+        : pts[pts.length - 1]?.price || 0;
+
+    if (liveTodayPrice > 0) {
+      const lastPt = pts[pts.length - 1];
+      if (!lastPt || lastPt.dateKey !== todayStrWib) {
+        pts.push({
+          dateKey: todayStrWib,
+          ts: now,
+          month: formatLabelWib(now, "day"),
+          price: liveTodayPrice,
+          kind: "SOLD",
+        });
+      }
+    }
+
+    // Ensure at least 2 points for a valid SVG line
+    if (pts.length === 1 && liveTodayPrice > 0) {
+      const prevTs = now - Math.round(days / 2) * 86_400_000;
+      pts.unshift({
+        dateKey: new Date(prevTs).toISOString().slice(0, 10),
+        ts: prevTs,
+        month: formatLabelWib(prevTs, mode),
+        price: pts[0].price,
+        kind: "SOLD",
       });
     }
-    return pts;
+
+    return pts.slice(-12).map(({ month, price, dateKey }) => ({
+      month,
+      price,
+      date: dateKey,
+    }));
   };
 
   return {
-    "1M": makeSeries(7, 4, 11, "day"),
-    "3M": makeSeries(7, 14, 33, "day"),
-    "1Y": makeSeries(12, 30, 55, "month"),
+    "1M": buildForWindow(30, "day"),
+    "3M": buildForWindow(90, "day"),
+    "1Y": buildForWindow(365, "month"),
   };
 }
 
@@ -2233,8 +2233,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v15 so strict LH_ItemCondition + fixed SNKRDUNK + no-PriceCharting-links take effect immediately
-  const cacheKey = `v15|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v16 so stale Google-snippet SNKRDUNK prices & old fake chart series are cleared immediately
+  const cacheKey = `v16|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
@@ -2470,7 +2470,11 @@ export async function GET(req: NextRequest) {
       ? medianOf(allListingsCombined.slice(0, 5).map((h) => h.price))
       : 0;
 
-  const chartSeries = buildChartSeries(ebaySoldMedianIdr, seed);
+  const chartSeries = buildRealChartSeries(
+    allSoldCombined,
+    allListingsCombined,
+    ebaySoldMedianIdr
+  );
 
   const payload = {
     query,
