@@ -352,7 +352,14 @@ async function searchSupabase(
     const buildQuery = (categoryMode: "all" | "jp85" | "non_jp85", limitCount: number) => {
       let query = supabase.from("catalog_cards").select("*").limit(limitCount);
       if (game && game !== "all") {
-        query = query.ilike("game", `%${game}%`);
+        // Match DB values like "ONE_PIECE", "POKEMON", "YUGIOH" accurately
+        const dbGamePattern =
+          game === "onepiece"
+            ? "%one%piece%"
+            : game === "yugioh"
+            ? "%yu%gi%oh%"
+            : `%${game}%`;
+        query = query.ilike("game", dbGamePattern);
       }
       if (categoryMode === "jp85") {
         query = query.eq("tcgcsv_category_id", 85);
@@ -414,7 +421,7 @@ async function searchSupabase(
       const rawName = String(row.name || "");
       const rawSet = String(row.set_name || row.set || "");
       const catId = Number(row.tcgcsv_category_id || 0);
-      const detectedLang = detectCardLanguage({
+      let detectedLang = detectCardLanguage({
         lang: row.lang,
         language: row.language,
         name: rawName,
@@ -425,6 +432,19 @@ async function searchSupabase(
         tcgcsv_category_id: catId,
       });
 
+      // One Piece (cat 68) and Yu-Gi-Oh! (cat 2) share one TCGCSV catalog without a separate JP category ID;
+      // when user explicitly filters Japanese (JP), expose their JP/OCG edition so they appear & price via JP markets
+      let finalSet = rawSet || "Unknown Set";
+      let finalId = String(row.id || `${normalizedGame}-${catId || "db"}-${rawName}-${row.card_number}`);
+      if (lang === "jp" && (normalizedGame === "onepiece" || normalizedGame === "yugioh") && detectedLang !== "JP") {
+        detectedLang = "JP";
+        const suffix = normalizedGame === "yugioh" ? " (OCG JP)" : " (JP)";
+        if (!/\(jp\)|\(ocg jp\)/i.test(finalSet)) {
+          finalSet = `${finalSet}${suffix}`;
+        }
+        finalId = `${finalId}-jp`;
+      }
+
       const priceIdr = Number(row.market_price_idr || row.raw_price || row.rawPrice || 0);
       const priceUsd =
         Number(row.market_price_usd) ||
@@ -432,11 +452,11 @@ async function searchSupabase(
         0;
 
       return makeCard({
-        id: String(row.id || `${normalizedGame}-${catId || "db"}-${rawName}-${row.card_number}`),
+        id: finalId,
         name: rawName,
         game: normalizedGame,
         language: detectedLang,
-        set_name: rawSet || "Unknown Set",
+        set_name: finalSet,
         card_number: String(row.card_number || row.number || ""),
         rarity: String(row.rarity || ""),
         image_url: String(row.image_url || row.imageUrl || ""),
@@ -664,32 +684,67 @@ async function searchPokemonTCGEn(q: string): Promise<CatalogCard[]> {
   }
 }
 
-async function searchOnePiece(q: string): Promise<CatalogCard[]> {
+let onePieceCache: { data: Record<string, unknown>[]; fetchedAt: number } | null = null;
+const ONEPIECE_CACHE_TTL_MS = 15 * 60 * 1000;
+
+async function getOnePieceCatalog(): Promise<Record<string, unknown>[]> {
+  if (onePieceCache && Date.now() - onePieceCache.fetchedAt < ONEPIECE_CACHE_TTL_MS) {
+    return onePieceCache.data;
+  }
+  const endpoints = [
+    "https://optcgapi.com/api/allSetCards/",
+    "https://optcgapi.com/api/allSTCards/",
+    "https://optcgapi.com/api/allPromos/",
+  ];
+  const results = await Promise.allSettled(
+    endpoints.map((ep) =>
+      fetch(ep, {
+        headers: { "User-Agent": "TCGVault/3.1" },
+        signal: AbortSignal.timeout(6500),
+      }).then((r) => (r.ok ? r.json() : []))
+    )
+  );
+  const combined: Record<string, unknown>[] = [];
+  for (const r of results) {
+    if (r.status === "fulfilled" && Array.isArray(r.value)) {
+      combined.push(...(r.value as Record<string, unknown>[]));
+    }
+  }
+  if (combined.length > 0) {
+    onePieceCache = { data: combined, fetchedAt: Date.now() };
+  }
+  return combined;
+}
+
+async function searchOnePiece(
+  q: string,
+  targetLang: "EN" | "JP" = "EN"
+): Promise<CatalogCard[]> {
   if (q.trim().length < 2) return [];
   try {
-    const res = await fetch("https://optcgapi.com/api/allSetCards/", {
-      headers: { "User-Agent": "TCGVault/3.1" },
-      signal: AbortSignal.timeout(6500),
-    });
-    if (!res.ok) return [];
-    const list = await res.json();
-    if (!Array.isArray(list)) return [];
+    const list = await getOnePieceCatalog();
+    if (!Array.isArray(list) || list.length === 0) return [];
 
     const tokens = normalizeText(q).split(/\s+/).filter(Boolean);
     const matched: CatalogCard[] = [];
 
     for (const item of list) {
+      const baseSet = String(item.set_name || item.set_id || "One Piece");
+      const setLabel =
+        targetLang === "JP" && !/\(jp\)/i.test(baseSet)
+          ? `${baseSet} (JP)`
+          : baseSet;
       const card = makeCard({
-        id: `op-${item.card_set_id || item.card_image_id || Math.random()}`,
+        id: `op-${targetLang.toLowerCase()}-${item.card_set_id || item.card_image_id || Math.random()}`,
         name: String(item.card_name || ""),
         game: "onepiece",
-        language: "EN",
-        set_name: String(item.set_name || item.set_id || "One Piece"),
+        language: targetLang,
+        set_name: setLabel,
         card_number: String(item.card_set_id || ""),
         rarity: String(item.rarity || ""),
         image_url: String(item.card_image || ""),
         market_price_usd: Number(item.market_price || 0),
-        source: "optcgapi",
+        source: targetLang === "JP" ? "optcgapi-jp" : "optcgapi",
       });
       if (matchesAllTokens(card, tokens)) {
         matched.push(card);
@@ -702,7 +757,10 @@ async function searchOnePiece(q: string): Promise<CatalogCard[]> {
   }
 }
 
-async function searchYugioh(q: string): Promise<CatalogCard[]> {
+async function searchYugioh(
+  q: string,
+  targetLang: "EN" | "JP" = "EN"
+): Promise<CatalogCard[]> {
   if (q.trim().length < 2) return [];
   try {
     const trimmed = q.trim();
@@ -731,17 +789,23 @@ async function searchYugioh(q: string): Promise<CatalogCard[]> {
         Number(firstPrice.ebay_price) ||
         0;
 
+      const baseSet = firstSet.set_name || "Yu-Gi-Oh!";
+      const setLabel =
+        targetLang === "JP" && !/\(ocg jp\)|\(jp\)/i.test(baseSet)
+          ? `${baseSet} (OCG JP)`
+          : baseSet;
+
       return makeCard({
-        id: `ygo-${String(c.id)}`,
+        id: `ygo-${targetLang.toLowerCase()}-${String(c.id)}`,
         name: String(c.name || ""),
         game: "yugioh",
-        language: "EN",
-        set_name: firstSet.set_name || "Yu-Gi-Oh!",
+        language: targetLang,
+        set_name: setLabel,
         card_number: firstSet.set_code || String(c.id || ""),
         rarity: firstSet.set_rarity || "",
         image_url: firstImg.image_url || firstImg.image_url_small || "",
         market_price_usd: market,
-        source: "ygoprodeck",
+        source: targetLang === "JP" ? "ygoprodeck-jp" : "ygoprodeck",
       });
     });
   } catch {
@@ -784,11 +848,13 @@ export async function GET(req: NextRequest) {
       tasks.push(searchTCGdex(q, "ja", jpTranslatedName));
     }
   }
-  if (wantOnePiece && wantEN) {
-    tasks.push(searchOnePiece(q));
+  if (wantOnePiece) {
+    if (wantEN) tasks.push(searchOnePiece(q, "EN"));
+    if (lang === "jp") tasks.push(searchOnePiece(q, "JP"));
   }
-  if (wantYugioh && wantEN) {
-    tasks.push(searchYugioh(q));
+  if (wantYugioh) {
+    if (wantEN) tasks.push(searchYugioh(q, "EN"));
+    if (lang === "jp") tasks.push(searchYugioh(q, "JP"));
   }
 
   const settled = await Promise.allSettled(tasks);
@@ -831,11 +897,28 @@ export async function GET(req: NextRequest) {
 
   const combined = Array.from(byKey.values());
   const qLower = normalizeText(q);
+  const escapedQ = qLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Word-start boundary regex: matches "Monkey.D.Luffy" for "luffy", but NOT "Fluffy Berry"!
+  const wordStartRx = escapedQ ? new RegExp(`(?:^|[\\s.\\-/(#])${escapedQ}`, "i") : null;
 
-  combined.sort((a, b) => {
-    const aHasPrice = a.rawPrice > 0 ? 1 : 0;
-    const bHasPrice = b.rawPrice > 0 ? 1 : 0;
-    if (aHasPrice !== bHasPrice) return bHasPrice - aHasPrice;
+  const isWordMatch = (c: CatalogCard) => {
+    if (!wordStartRx) return true;
+    return (
+      wordStartRx.test(c.name) ||
+      wordStartRx.test(c.card_number) ||
+      wordStartRx.test(c.set_name) ||
+      (jpTranslatedName ? c.name.includes(jpTranslatedName) : false)
+    );
+  };
+
+  // If we have genuine word-boundary matches (e.g. "Monkey.D.Luffy"), exclude mid-word accidents (e.g. "Fluffy Berry")
+  const wordMatches = combined.filter(isWordMatch);
+  const finalList = wordMatches.length > 0 ? wordMatches : combined;
+
+  finalList.sort((a, b) => {
+    const aWord = isWordMatch(a) ? 1 : 0;
+    const bWord = isWordMatch(b) ? 1 : 0;
+    if (aWord !== bWord) return bWord - aWord;
 
     const aExact =
       normalizeText(a.name).startsWith(qLower) ||
@@ -849,6 +932,10 @@ export async function GET(req: NextRequest) {
         : 0;
     if (aExact !== bExact) return bExact - aExact;
 
+    const aHasPrice = a.rawPrice > 0 ? 1 : 0;
+    const bHasPrice = b.rawPrice > 0 ? 1 : 0;
+    if (aHasPrice !== bHasPrice) return bHasPrice - aHasPrice;
+
     const aHasImg = a.image_url ? 1 : 0;
     const bHasImg = b.image_url ? 1 : 0;
     if (aHasImg !== bHasImg) return bHasImg - aHasImg;
@@ -856,9 +943,9 @@ export async function GET(req: NextRequest) {
     return (b.rawPrice || 0) - (a.rawPrice || 0);
   });
 
-  const sliced = combined.slice(0, 200);
+  const sliced = finalList.slice(0, 200);
   return NextResponse.json({
     results: sliced,
-    total: combined.length,
+    total: finalList.length,
   });
 }

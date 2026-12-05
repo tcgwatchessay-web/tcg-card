@@ -159,10 +159,13 @@ export default function TCGVaultApp() {
   const [searchResults, setSearchResults] = useState<any[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
 
-  // Refs to prevent race conditions & trigger instant mobile keyboard on 1st tap
+  // Refs to prevent race conditions, cache search/market results, & trigger instant mobile keyboard on 1st tap
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchReqIdRef = useRef<number>(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const lastSearchKeyRef = useRef<string>("");
+  const searchCacheRef = useRef<Map<string, any[]>>(new Map());
+  const marketCacheRef = useRef<Map<string, any>>(new Map());
 
   // Detail & Market API states
   const [detailCard, setDetailCard] = useState<any>(null);
@@ -393,22 +396,34 @@ export default function TCGVaultApp() {
     return () => clearTimeout(timer);
   }, [cards, sales, transactions, batches, hydrated, pushVaultToCloud]);
 
-  // Safe, abortable catalog search
-  const runCatalogSearch = useCallback(async (q: string, tcgFilter: string, langFilter: string) => {
+  // Safe, abortable & cached catalog search
+  const runCatalogSearch = useCallback(async (q: string, tcgFilter: string, langFilter: string, force = false) => {
     const clean = q.trim();
+    const cacheKey = `${clean.toLowerCase()}|${tcgFilter}|${langFilter}`;
+
     if (searchAbortRef.current) {
       searchAbortRef.current.abort();
     }
     const reqId = ++searchReqIdRef.current;
 
     if (!clean) {
+      lastSearchKeyRef.current = "";
       setSearchResults([]);
+      setSearchLoading(false);
+      return;
+    }
+
+    // Serve immediately from client memory cache if already fetched (0ms when pressing Back or toggling back!)
+    if (!force && searchCacheRef.current.has(cacheKey)) {
+      lastSearchKeyRef.current = cacheKey;
+      setSearchResults(searchCacheRef.current.get(cacheKey) || []);
       setSearchLoading(false);
       return;
     }
 
     const controller = new AbortController();
     searchAbortRef.current = controller;
+    lastSearchKeyRef.current = cacheKey;
 
     const gameParam =
       tcgFilter === "Pokémon" ? "POKEMON" :
@@ -423,23 +438,34 @@ export default function TCGVaultApp() {
       );
       const data = await res.json();
       if (reqId !== searchReqIdRef.current) return;
-      setSearchResults(Array.isArray(data.results) ? data.results : []);
+      const rows = Array.isArray(data.results) ? data.results : [];
+      searchCacheRef.current.set(cacheKey, rows);
+      setSearchResults(rows);
     } catch (err: any) {
       if (err?.name === "AbortError") return;
-      if (reqId === searchReqIdRef.current) setSearchResults([]);
+      if (reqId === searchReqIdRef.current) {
+        lastSearchKeyRef.current = "";
+        setSearchResults([]);
+      }
     } finally {
       if (reqId === searchReqIdRef.current) setSearchLoading(false);
     }
   }, []);
 
-  // Debounced auto-search whenever searchQuery, searchTcg, or searchLang changes on search page
+  // Debounced auto-search ONLY when searchQuery, searchTcg, or searchLang actually changes (NEVER on Back!)
   useEffect(() => {
     if (page !== "search") return;
-    if (!searchQuery.trim()) {
+    const clean = searchQuery.trim();
+    if (!clean) {
       if (searchAbortRef.current) searchAbortRef.current.abort();
       searchReqIdRef.current++;
+      lastSearchKeyRef.current = "";
       setSearchResults([]);
       setSearchLoading(false);
+      return;
+    }
+    const currentKey = `${clean.toLowerCase()}|${searchTcg}|${searchLang}`;
+    if (lastSearchKeyRef.current === currentKey) {
       return;
     }
     const timer = setTimeout(() => {
@@ -457,21 +483,33 @@ export default function TCGVaultApp() {
     return true;
   });
 
-  // Fetch Market Data saat buka detail / ganti grade / ganti bahasa
+  // Fetch Market Data saat buka detail / ganti grade / ganti bahasa (with instant client cache)
   useEffect(() => {
     if (page !== "detail" || !detailCard) return;
     let cancelled = false;
     async function loadMarket() {
+      const rawBase = detailCard.rawPrice || detailCard.targetPrice || 0;
+      const lang = detailLangOverride || detectCardLanguage(detailCard);
+      const setParam = detailCard.set || detailCard.set_name || "";
+      const numParam = detailCard.number || detailCard.card_number || "";
+      const mKey = `${(detailCard.name || "").toLowerCase()}|${setParam.toLowerCase()}|${numParam.toLowerCase()}|${detailGrade}|${lang}`;
+
+      if (marketRefreshTick === 0 && marketCacheRef.current.has(mKey)) {
+        setMarketData(marketCacheRef.current.get(mKey));
+        setMarketLoading(false);
+        return;
+      }
+
       setMarketLoading(true);
       try {
-        const rawBase = detailCard.rawPrice || detailCard.targetPrice || 0;
-        const lang = detailLangOverride || detectCardLanguage(detailCard);
-        const setParam = detailCard.set || detailCard.set_name || "";
         const refreshParam = marketRefreshTick > 0 ? "&refresh=1" : "";
-        const url = `/api/market?name=${encodeURIComponent(detailCard.name || "")}&set=${encodeURIComponent(setParam)}&number=${encodeURIComponent(detailCard.number || detailCard.card_number || "")}&grade=${encodeURIComponent(detailGrade)}&lang=${encodeURIComponent(lang)}&rawPrice=${rawBase}${refreshParam}`;
+        const url = `/api/market?name=${encodeURIComponent(detailCard.name || "")}&set=${encodeURIComponent(setParam)}&number=${encodeURIComponent(numParam)}&grade=${encodeURIComponent(detailGrade)}&lang=${encodeURIComponent(lang)}&rawPrice=${rawBase}${refreshParam}`;
         const res = await fetch(url);
         const json = await res.json();
-        if (!cancelled) setMarketData(json);
+        if (!cancelled) {
+          marketCacheRef.current.set(mKey, json);
+          setMarketData(json);
+        }
       } catch {
         if (!cancelled) setMarketData(null);
         setMarketRefreshTick(0);
@@ -501,10 +539,12 @@ export default function TCGVaultApp() {
 
   function closeDetail() {
     const targetPage = detailOrigin === "search" ? "search" : detailOrigin === "home" ? "home" : tab;
-    setPage(targetPage);
     const y = savedScrollYRef.current;
+    setPage(targetPage);
     requestAnimationFrame(() => {
-      window.scrollTo({ top: y, behavior: "instant" as ScrollBehavior });
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: y, behavior: "instant" as ScrollBehavior });
+      });
     });
   }
 
@@ -1070,9 +1110,9 @@ export default function TCGVaultApp() {
           </div>
         )}
 
-        {/* FULL-SCREEN / WIDE SEARCH */}
-        {page === "search" && (
-          <div>
+        {/* FULL-SCREEN / WIDE SEARCH (kept mounted while viewing detail from search so Back is instant with zero reload & preserved scroll!) */}
+        {(page === "search" || (page === "detail" && detailOrigin === "search")) && (
+          <div className={page === "search" ? "block" : "hidden"}>
             <div className="bg-white px-4 md:px-6 py-4 border-b border-slate-200 sticky top-0 md:top-16 z-20 space-y-3.5">
               <div className="flex items-center gap-3 w-full max-w-5xl">
                 <button onClick={() => setPage(tab)} className="p-2.5 rounded-full hover:bg-slate-100 shrink-0">
@@ -1081,14 +1121,13 @@ export default function TCGVaultApp() {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    runCatalogSearch(searchQuery, searchTcg, searchLang);
+                    runCatalogSearch(searchQuery, searchTcg, searchLang, true);
                   }}
                   className="relative flex-1"
                 >
                   <Search className="w-5 h-5 text-slate-400 absolute left-4 top-3.5" />
                   <input
                     ref={searchInputRef}
-                    autoFocus
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Cari nama kartu, Pokémon Jepang (Charizard / ピカチュウ), atau nomor (199, OP05-119)..."
@@ -1098,6 +1137,7 @@ export default function TCGVaultApp() {
                     <button
                       type="button"
                       onClick={() => {
+                        lastSearchKeyRef.current = "";
                         setSearchQuery("");
                         setSearchResults([]);
                         searchInputRef.current?.focus();

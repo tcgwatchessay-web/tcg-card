@@ -795,68 +795,102 @@ async function fetchSerpApiEbayListings(
     const soldFromSerp: HistoryItem[] = [];
     const parsedGrade = parseTargetGrade(targetGrade);
 
-    for (let i = 0; i < list.length && listings.length < 30; i++) {
-      const item = list[i] as Record<string, unknown>;
-      const title = String(item.title || "").trim();
-      const link = String(item.link || "").split("?")[0].trim();
-      const thumb = upgradeThumbUrl(String(item.thumbnail || ""));
-      const priceUsd = extractSerpPriceUsd(item);
+    const processItems = (
+      rawList: unknown[],
+      forceSold: boolean,
+      targetArr: HistoryItem[],
+      limit: number
+    ) => {
+      for (let i = 0; i < rawList.length && targetArr.length < limit; i++) {
+        const item = rawList[i] as Record<string, unknown>;
+        const title = String(item.title || "").trim();
+        const link = String(item.link || "").split("?")[0].trim();
+        const thumb = upgradeThumbUrl(String(item.thumbnail || ""));
+        const priceUsd = extractSerpPriceUsd(item);
 
-      const conditionText = String(item.condition || "");
-      const subtitleText = String(item.subtitle || "");
-      const extText = Array.isArray(item.extensions)
-        ? item.extensions.filter((e) => typeof e === "string").join(" ")
-        : "";
-      const extraMeta = `${conditionText} ${subtitleText} ${extText}`.trim();
+        const conditionText = String(item.condition || "");
+        const subtitleText = String(item.subtitle || "");
+        const extText = Array.isArray(item.extensions)
+          ? item.extensions.filter((e) => typeof e === "string").join(" ")
+          : "";
+        const extraMeta = `${conditionText} ${subtitleText} ${extText}`.trim();
 
-      if (!link || priceUsd <= 0) continue;
+        if (!link || priceUsd <= 0) continue;
 
-      // Extra hard check on eBay structured condition field for RAW
-      if (parsedGrade.isRaw && /\bgraded\b/i.test(conditionText)) continue;
+        // Extra hard check on eBay structured condition field for RAW
+        if (parsedGrade.isRaw && /\bgraded\b/i.test(conditionText)) continue;
 
-      if (
-        !matchesCardIdentityAndGrade(
+        if (
+          !matchesCardIdentityAndGrade(
+            title,
+            extraMeta,
+            targetGrade,
+            lang,
+            coreTokens,
+            rawJpName,
+            cardNumber
+          )
+        ) {
+          continue;
+        }
+
+        const { dateStr, ts, hasExplicitSoldDate } = parseSerpDate(item, i);
+        const isSold = forceSold || hasExplicitSoldDate;
+        const isAuction =
+          Boolean(item.bids) ||
+          /\bbid(s)?\b/i.test(extText);
+
+        targetArr.push({
+          id: `serp-ebay-${isSold ? "sold" : "list"}-${i}-${link.slice(-8)}`,
+          source: "EBAY",
+          listingType: isSold ? "SOLD" : "LISTING",
           title,
-          extraMeta,
-          targetGrade,
-          lang,
-          coreTokens,
-          rawJpName,
-          cardNumber
-        )
-      ) {
-        continue;
+          price: Math.round(priceUsd * usdToIdr),
+          grade: parsedGrade.isRaw ? "RAW" : targetGrade,
+          condition: conditionText || (parsedGrade.isRaw ? "Ungraded" : targetGrade),
+          date: dateStr,
+          time: isSold
+            ? "eBay Sold"
+            : isAuction
+            ? "eBay Auction"
+            : "eBay Listing",
+          sortTs: ts,
+          url: link,
+          imageUrl: thumb,
+          isLive: true,
+        });
       }
+    };
 
-      const { dateStr, ts, hasExplicitSoldDate } = parseSerpDate(item, i);
-      const isAuction =
-        Boolean(item.bids) ||
-        /\bbid(s)?\b/i.test(extText);
+    // Parse active listings from the primary SerpApi eBay response
+    processItems(list, false, listings, 30);
 
-      const entry: HistoryItem = {
-        id: `serp-ebay-${i}-${link.slice(-8)}`,
-        source: "EBAY",
-        listingType: hasExplicitSoldDate ? "SOLD" : "LISTING",
-        title,
-        price: Math.round(priceUsd * usdToIdr),
-        grade: parsedGrade.isRaw ? "RAW" : targetGrade,
-        condition: conditionText || (parsedGrade.isRaw ? "Ungraded" : targetGrade),
-        date: dateStr,
-        time: hasExplicitSoldDate
-          ? "eBay Sold"
-          : isAuction
-          ? "eBay Auction"
-          : "eBay Listing",
-        sortTs: ts,
-        url: link,
-        imageUrl: thumb,
-        isLive: true,
-      };
+    // Also try SerpApi's dynamic Sold/Completed popular_filter if eBay returned one!
+    const popFilters = Array.isArray(result.json?.popular_filters)
+      ? result.json.popular_filters
+      : [];
+    const soldFilter = popFilters.find(
+      (f: Record<string, unknown>) =>
+        typeof f?.name === "string" &&
+        /\b(sold|completed)\b/i.test(f.name) &&
+        typeof f?.parameter === "string"
+    );
 
-      if (hasExplicitSoldDate) {
-        soldFromSerp.push(entry);
-      } else {
-        listings.push(entry);
+    if (soldFilter?.parameter) {
+      try {
+        const soldAttempt = await callSerp({
+          popular_filters: String(soldFilter.parameter),
+          _sop: "13",
+        });
+        if (
+          soldAttempt.ok &&
+          Array.isArray(soldAttempt.json?.organic_results) &&
+          soldAttempt.json.organic_results.length > 0
+        ) {
+          processItems(soldAttempt.json.organic_results, true, soldFromSerp, 20);
+        }
+      } catch {
+        // ignore secondary sold attempt failure
       }
     }
 
@@ -1779,9 +1813,10 @@ function selectBestPriceChartingUrl(
     score += nameHits * 45;
     if (coreTokens.length > 0 && nameHits === 0) score -= 120;
 
-    // Card number match in slug (e.g. "-217" or "-093")
+    // Card number match in slug (e.g. "-217", "-093", or "-op05-119")
     if (shortNum) {
-      const numRx = new RegExp(`(?:-|/)0*${shortNum}(?:-|$)`);
+      const escapedShort = shortNum.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const numRx = new RegExp(`(?:-|/)0*${escapedShort}(?:-|$)`);
       if (numRx.test(slug)) score += 110;
       else score -= 40;
     }
@@ -1815,17 +1850,27 @@ function parsePriceChartingTable(
   const sales: HistoryItem[] = [];
   const parsedGrade = parseTargetGrade(targetGrade);
 
-  for (let i = 0; i < rowMatches.length && sales.length < 20; i++) {
+  for (let i = 0; i < rowMatches.length && sales.length < 25; i++) {
     const trAttrs = rowMatches[i][1] || "";
     const rowBody = rowMatches[i][2] || "";
 
+    // Match ISO date (2026-11-15) or short US date (Nov 15, 2026 / 2026/11/15)
     const isoDateM = rowBody.match(/(\d{4}-\d{2}-\d{2})/);
+    const altDateM = !isoDateM
+      ? rowBody.match(/<td[^>]*class=["'][^"']*date[^"']*["'][^>]*>([\s\S]*?)<\/td>/i)
+      : null;
+    const rawDateText = isoDateM
+      ? isoDateM[1]
+      : altDateM
+      ? stripHtml(altDateM[1])
+      : "";
+
     const priceM =
       rowBody.match(
         /<td[^>]*class=["'][^"']*numeric[^"']*["'][^>]*>[\s\S]*?\$([0-9,]+(?:\.[0-9]{2})?)/i
-      ) || rowBody.match(/\$([0-9,]+\.[0-9]{2})/);
+      ) || rowBody.match(/\$([0-9,]+(?:\.[0-9]{2})?)/);
 
-    if (!isoDateM || !priceM) continue;
+    if (!rawDateText || !priceM) continue;
 
     const titleM = rowBody.match(
       /<td[^>]*class=["'][^"']*title[^"']*["'][^>]*>([\s\S]*?)<\/td>/i
@@ -1838,38 +1883,41 @@ function parsePriceChartingTable(
     if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
     if (JUNK_LOT_REGEX.test(title)) continue;
 
-    // Reject conflicting card number
+    // Reject conflicting card number if listing specifies another card's fraction
     if (checkCardNumberMatch(title, cardNumber) === "CONFLICT") continue;
 
     // Strict RAW vs Graded check on PriceCharting rows!
-    // PriceCharting's ungraded table frequently contains misclassified PSA/BGS/CGC slabs — filter them out!
+    // - For RAW: strictly drop any graded slab that leaked into PriceCharting's ungraded tab
+    // - For Graded: drop any row explicitly belonging to a DIFFERENT grade (e.g. PSA 9 or CGC 10 inside PSA 10 tab)
     if (parsedGrade.isRaw && isGradedText(title)) continue;
     if (!parsedGrade.isRaw && isGradedText(title) && !matchesExactGrade(title, targetGrade)) {
       continue;
     }
 
+    // PriceCharting already scoped this table to the matched product page;
+    // only require soft identity sanity when title is long enough (allow Japanese-only titles on JP cards)
     const titleLower = title.toLowerCase();
     const jpBase = rawJpName.replace(/(ex|gx|vmax|vstar|v)$/i, "").trim();
+    const hasJpChars = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(title);
     const hasMatch =
-      (jpBase.length >= 2 &&
-        /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(jpBase) &&
-        title.includes(jpBase)) ||
+      hasJpChars ||
+      (jpBase.length >= 2 && title.includes(jpBase)) ||
       coreTokens.length === 0 ||
-      coreTokens.every((t) => titleLower.includes(t));
+      coreTokens.some((t) => titleLower.includes(t));
     if (!hasMatch) continue;
 
     const itemUrl = extractDirectItemUrl(trAttrs, rowBody, fallbackSearchUrl);
-    const ts = new Date(isoDateM[1]).getTime() || Date.now();
+    const { dateStr, ts } = parseFlexibleDate(rawDateText, sales.length);
 
     sales.push({
-      id: `pc-ebay-${i}-${isoDateM[1]}-${Math.round(priceUsd * 100)}`,
+      id: `pc-ebay-${i}-${dateStr}-${Math.round(priceUsd * 100)}`,
       source: "EBAY",
       listingType: "SOLD",
       title,
       price: Math.round(priceUsd * usdToIdr),
       grade: parsedGrade.isRaw ? "RAW" : targetGrade,
       condition: parsedGrade.isRaw ? "Ungraded" : targetGrade,
-      date: isoDateM[1],
+      date: dateStr,
       time: "eBay Sold",
       sortTs: ts,
       url: itemUrl,
@@ -1995,25 +2043,65 @@ async function fetchPriceChartingData(
       cleanNum ? `#${cleanNum}` : ""
     }`.trim();
 
+    // Scan ALL occurrences of each candidate class (the first occurrence is often the tab <li> header, not the <table>!)
     for (const cls of candidateClasses) {
-      const idx = productHtml.indexOf(cls);
-      if (idx === -1) continue;
-      const slice = productHtml.slice(idx, idx + 120000);
-      const endTable = slice.indexOf("</table>");
-      const tableChunk = endTable !== -1 ? slice.slice(0, endTable + 8) : slice;
-      const parsed = parsePriceChartingTable(
-        tableChunk,
-        grade,
-        fallbackTitle,
-        fallbackSearchUrl,
-        coreTokens,
-        name,
-        cleanNum,
-        usdToIdr
-      );
-      if (parsed.length > 0) {
-        sales = parsed;
-        break;
+      let searchPos = 0;
+      while (searchPos < productHtml.length) {
+        const idx = productHtml.indexOf(cls, searchPos);
+        if (idx === -1) break;
+        searchPos = idx + cls.length;
+
+        const slice = productHtml.slice(idx, idx + 140000);
+        const tableStart = slice.search(/<table\b/i);
+        const tableEnd = slice.search(/<\/table>/i);
+        if (tableEnd === -1) continue;
+
+        // If <table appears soon after the class marker (container div) or we are already inside a <table class="...">
+        const tableChunk =
+          tableStart !== -1 && tableStart < tableEnd && tableStart < 1500
+            ? slice.slice(tableStart, tableEnd + 8)
+            : slice.slice(0, tableEnd + 8);
+
+        const parsed = parsePriceChartingTable(
+          tableChunk,
+          grade,
+          fallbackTitle,
+          fallbackSearchUrl,
+          coreTokens,
+          name,
+          cleanNum,
+          usdToIdr
+        );
+        if (parsed.length > 0) {
+          sales = parsed;
+          break;
+        }
+      }
+      if (sales.length > 0) break;
+    }
+
+    // Fallback: if PriceCharting renamed the tab class, scan any completed-auctions section in the page
+    if (sales.length === 0) {
+      const caIdx = productHtml.indexOf("completed-auctions");
+      if (caIdx !== -1) {
+        const caSlice = productHtml.slice(caIdx, caIdx + 180000);
+        const tables = [...caSlice.matchAll(/<table[^>]*>([\s\S]*?)<\/table>/gi)];
+        for (const tMatch of tables) {
+          const parsed = parsePriceChartingTable(
+            tMatch[0],
+            grade,
+            fallbackTitle,
+            fallbackSearchUrl,
+            coreTokens,
+            name,
+            cleanNum,
+            usdToIdr
+          );
+          if (parsed.length > 0) {
+            sales = parsed;
+            break;
+          }
+        }
       }
     }
 
@@ -2065,8 +2153,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v13 so stale/polluted v11 cache entries are immediately refreshed
-  const cacheKey = `v13|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v14 so refreshed Sold + Listing data is fetched cleanly
+  const cacheKey = `v14|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
