@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { detectCardLanguage, hasJapaneseChars } from "@/lib/card-lang";
 
 export const dynamic = "force-dynamic";
 
@@ -22,6 +23,7 @@ export interface CatalogCard {
   market_price_usd: number;
   rawPrice: number;
   source?: string;
+  tcgcsv_category_id?: number;
 }
 
 // Comprehensive EN -> JP dictionary for Pokémon & Trainers
@@ -194,7 +196,7 @@ function gameToTcgLabel(game: "pokemon" | "onepiece" | "yugioh"): "Pokémon" | "
 }
 
 function looksLikeJapanese(str: string): boolean {
-  return /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(str);
+  return hasJapaneseChars(str);
 }
 
 function upgradeImageUrl(rawUrl: string): string {
@@ -272,6 +274,7 @@ function makeCard(params: {
   market_price_usd: number;
   raw_price_idr?: number;
   source?: string;
+  tcgcsv_category_id?: number;
 }): CatalogCard {
   const usd = Number((params.market_price_usd || 0).toFixed(2));
   const idr =
@@ -297,6 +300,7 @@ function makeCard(params: {
     market_price_usd: usd,
     rawPrice: idr,
     source: params.source,
+    ...(params.tcgcsv_category_id ? { tcgcsv_category_id: params.tcgcsv_category_id } : {}),
   };
 }
 
@@ -328,13 +332,11 @@ async function searchSupabase(
       .filter((t) => t.length > 0);
     if (tokens.length === 0) return [];
 
-    let query = supabase.from("catalog_cards").select("*").limit(200);
+    // Choose the most informative token for the initial SQL ILIKE filter (prefer non-modifier / longest token)
+    const primaryToken =
+      tokens.find((t) => !MODIFIER_WORDS.has(t) && t.length >= 2) || tokens[0];
+    const primary = primaryToken.replace(/[%_,()]/g, "");
 
-    if (game && game !== "all") {
-      query = query.ilike("game", `%${game}%`);
-    }
-
-    const primary = tokens[0].replace(/[%_,()]/g, "");
     const orClauses: string[] = [];
     if (primary) {
       orClauses.push(
@@ -346,14 +348,61 @@ async function searchSupabase(
     if (jpTranslatedName) {
       orClauses.push(`name.ilike.%${jpTranslatedName}%`);
     }
-    if (orClauses.length > 0) {
-      query = query.or(orClauses.join(","));
+
+    const buildQuery = (categoryMode: "all" | "jp85" | "non_jp85", limitCount: number) => {
+      let query = supabase.from("catalog_cards").select("*").limit(limitCount);
+      if (game && game !== "all") {
+        query = query.ilike("game", `%${game}%`);
+      }
+      if (categoryMode === "jp85") {
+        query = query.eq("tcgcsv_category_id", 85);
+      } else if (categoryMode === "non_jp85") {
+        query = query.neq("tcgcsv_category_id", 85);
+      }
+      if (orClauses.length > 0) {
+        query = query.or(orClauses.join(","));
+      }
+      return query;
+    };
+
+    const queries: ReturnType<typeof buildQuery>[] = [];
+    const wantPokemon = !game || game === "all" || game === "pokemon";
+
+    if (lang === "jp") {
+      if (wantPokemon) {
+        queries.push(buildQuery("jp85", 200));
+      }
+      // Also query general rows in case there are JP cards outside category 85 (e.g. One Piece/YGO JP or custom rows)
+      queries.push(buildQuery("all", 120));
+    } else if (lang === "en") {
+      queries.push(buildQuery(wantPokemon ? "non_jp85" : "all", 200));
+    } else {
+      // lang === "all": run both non-JP and JP(85) so JP cards are never drowned out by 200 EN rows
+      queries.push(buildQuery("non_jp85", 160));
+      if (wantPokemon) {
+        queries.push(buildQuery("jp85", 160));
+      }
     }
 
-    const { data, error } = await query;
-    if (error || !data) return [];
+    const queryResults = await Promise.allSettled(queries);
+    const allRows: Record<string, unknown>[] = [];
+    const seenRowIds = new Set<string>();
 
-    const mapped: CatalogCard[] = data.map((row: Record<string, unknown>) => {
+    for (const qr of queryResults) {
+      if (qr.status !== "fulfilled" || qr.value.error || !Array.isArray(qr.value.data)) continue;
+      for (const row of qr.value.data as Record<string, unknown>[]) {
+        const key = String(
+          row.id || `${row.tcgcsv_category_id || ""}-${row.tcgcsv_product_id || ""}-${row.name || ""}`
+        );
+        if (seenRowIds.has(key)) continue;
+        seenRowIds.add(key);
+        allRows.push(row);
+      }
+    }
+
+    if (allRows.length === 0) return [];
+
+    const mapped: CatalogCard[] = allRows.map((row: Record<string, unknown>) => {
       const rawGame = normalizeText(String(row.game || row.tcg || "pokemon"));
       const normalizedGame: "pokemon" | "onepiece" | "yugioh" =
         rawGame.includes("one")
@@ -364,16 +413,17 @@ async function searchSupabase(
 
       const rawName = String(row.name || "");
       const rawSet = String(row.set_name || row.set || "");
-      const rawLang = String(row.language || row.lang || "").toUpperCase();
-      const detectedLang: "EN" | "JP" =
-        rawLang === "JP" ||
-        rawLang === "JA" ||
-        looksLikeJapanese(rawName) ||
-        normalizeText(rawSet).includes("japanese") ||
-        normalizeText(rawSet).includes("(jp)") ||
-        normalizeText(String(row.id || "")).includes("-jp")
-          ? "JP"
-          : "EN";
+      const catId = Number(row.tcgcsv_category_id || 0);
+      const detectedLang = detectCardLanguage({
+        lang: row.lang,
+        language: row.language,
+        name: rawName,
+        set_name: rawSet,
+        card_number: row.card_number || row.number,
+        id: row.id,
+        image_url: row.image_url || row.imageUrl,
+        tcgcsv_category_id: catId,
+      });
 
       const priceIdr = Number(row.market_price_idr || row.raw_price || row.rawPrice || 0);
       const priceUsd =
@@ -382,7 +432,7 @@ async function searchSupabase(
         0;
 
       return makeCard({
-        id: String(row.id || `${normalizedGame}-${rawName}-${row.card_number}`),
+        id: String(row.id || `${normalizedGame}-${catId || "db"}-${rawName}-${row.card_number}`),
         name: rawName,
         game: normalizedGame,
         language: detectedLang,
@@ -393,6 +443,7 @@ async function searchSupabase(
         market_price_usd: priceUsd,
         raw_price_idr: priceIdr,
         source: "supabase",
+        tcgcsv_category_id: catId || undefined,
       });
     });
 

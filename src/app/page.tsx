@@ -7,6 +7,7 @@ import {
   Download, Lock, ExternalLink, Loader2, Upload, Image as ImageIcon, ZoomIn, RefreshCw,
   BarChart3, AlertTriangle
 } from "lucide-react";
+import { detectCardLanguage } from "@/lib/card-lang";
 
 const TODAY = new Date().toISOString().slice(0, 10);
 const CURRENT_MONTH = TODAY.slice(0, 7);
@@ -168,6 +169,8 @@ export default function TCGVaultApp() {
   const [detailOrigin, setDetailOrigin] = useState<"search" | "collection" | "home">("collection");
   const [detailGrade, setDetailGrade] = useState("RAW");
   const [detailSource, setDetailSource] = useState("ALL");
+  const [detailListMode, setDetailListMode] = useState<"SOLD" | "LISTING">("SOLD");
+  const [detailLangOverride, setDetailLangOverride] = useState<"EN" | "JP" | null>(null);
   const [detailSort, setDetailSort] = useState("NEWEST");
   const [chartRange, setChartRange] = useState<"1M" | "3M" | "1Y">("3M");
   const [hoveredChartIdx, setHoveredChartIdx] = useState<number | null>(null);
@@ -201,6 +204,8 @@ export default function TCGVaultApp() {
   const [fGradeVal, setFGradeVal] = useState("10");
   const [fName, setFName] = useState("");
   const [fSet, setFSet] = useState("");
+  const [fNumber, setFNumber] = useState("");
+  const [fLang, setFLang] = useState<"EN" | "JP">("EN");
   const [fQty, setFQty] = useState("1");
   const [fBuy, setFBuy] = useState("");
   const [fTarget, setFTarget] = useState("");
@@ -446,13 +451,13 @@ export default function TCGVaultApp() {
   // Strict client-side guard so Pokémon filter NEVER displays One Piece / Yu-Gi-Oh!
   const visibleSearchResults = searchResults.filter((c) => {
     const tcgVal = c.tcg || (c.game === "onepiece" ? "One Piece" : c.game === "yugioh" ? "Yu-Gi-Oh!" : "Pokémon");
-    const langVal = (c.lang || c.language || "EN").toUpperCase();
+    const langVal = detectCardLanguage(c);
     if (searchTcg !== "Semua" && tcgVal !== searchTcg) return false;
     if (searchLang !== "ALL" && langVal !== searchLang) return false;
     return true;
   });
 
-  // Fetch Market Data saat buka detail / ganti grade
+  // Fetch Market Data saat buka detail / ganti grade / ganti bahasa
   useEffect(() => {
     if (page !== "detail" || !detailCard) return;
     let cancelled = false;
@@ -460,7 +465,7 @@ export default function TCGVaultApp() {
       setMarketLoading(true);
       try {
         const rawBase = detailCard.rawPrice || detailCard.targetPrice || 0;
-        const lang = detailCard.lang || detailCard.language || "EN";
+        const lang = detailLangOverride || detectCardLanguage(detailCard);
         const setParam = detailCard.set || detailCard.set_name || "";
         const refreshParam = marketRefreshTick > 0 ? "&refresh=1" : "";
         const url = `/api/market?name=${encodeURIComponent(detailCard.name || "")}&set=${encodeURIComponent(setParam)}&number=${encodeURIComponent(detailCard.number || detailCard.card_number || "")}&grade=${encodeURIComponent(detailGrade)}&lang=${encodeURIComponent(lang)}&rawPrice=${rawBase}${refreshParam}`;
@@ -469,14 +474,14 @@ export default function TCGVaultApp() {
         if (!cancelled) setMarketData(json);
       } catch {
         if (!cancelled) setMarketData(null);
-    setMarketRefreshTick(0);
+        setMarketRefreshTick(0);
       } finally {
         if (!cancelled) setMarketLoading(false);
       }
     }
     loadMarket();
     return () => { cancelled = true; };
-  }, [page, detailCard, detailGrade, marketRefreshTick]);
+  }, [page, detailCard, detailGrade, detailLangOverride, marketRefreshTick]);
 
   function openDetail(card: any, origin: "search" | "collection" | "home", initialGrade = "RAW") {
     savedScrollYRef.current = window.scrollY;
@@ -484,6 +489,8 @@ export default function TCGVaultApp() {
     setDetailOrigin(origin);
     setDetailGrade(initialGrade);
     setDetailSource("ALL");
+    setDetailListMode("SOLD");
+    setDetailLangOverride(null);
     setChartRange("3M");
     setHoveredChartIdx(null);
     setMarketData(null);
@@ -531,9 +538,22 @@ export default function TCGVaultApp() {
     setFGradeVal(defaultGrade.startsWith("PSA ") ? defaultGrade.replace("PSA ", "") : "10");
     setFName(pf.name || "");
     setFSet(pf.set || pf.set_name || "");
+    setFNumber(pf.number || pf.card_number || "");
+    setFLang(
+      ex
+        ? detectCardLanguage(ex)
+        : prefill
+        ? detailLangOverride || detectCardLanguage(prefill)
+        : "EN"
+    );
     setFQty(ex ? String(ex.quantity) : "1");
     setFBuy(ex ? formatDots(ex.baseBuyPrice) : "");
-    const suggestedPrice = activeMarketPrice && prefill ? activeMarketPrice : pf.rawPrice ? getPriceForGrade(pf.rawPrice, defaultGrade) : 0;
+    const suggestedPrice =
+      (soldMarketPrice || activeMarketPrice) && prefill
+        ? soldMarketPrice || activeMarketPrice
+        : pf.rawPrice
+        ? getPriceForGrade(pf.rawPrice, defaultGrade)
+        : 0;
     setFTarget(ex ? formatDots(ex.targetPrice) : suggestedPrice ? formatDots(suggestedPrice) : "");
     setFBatch(ex?.batchId || "");
     setFImg(pf.imageUrl || pf.image_url || "");
@@ -602,7 +622,7 @@ export default function TCGVaultApp() {
     if (editCardId) {
       const nextCards = cards.map((c) =>
         c.id === editCardId
-          ? { ...c, tcg: fTcg, cardType: fCat, condition: cond, name: fName.trim(), set: fSet.trim() || "-", quantity: qty, initialQuantity: qty, baseBuyPrice, buyPrice: baseBuyPrice, targetPrice, batchId: fBatch, imageUrl: fImg, averageCost: fAvg, productKey }
+          ? { ...c, tcg: fTcg, cardType: fCat, condition: cond, name: fName.trim(), set: fSet.trim() || "-", number: fNumber.trim(), lang: fLang, language: fLang, quantity: qty, initialQuantity: qty, baseBuyPrice, buyPrice: baseBuyPrice, targetPrice, batchId: fBatch, imageUrl: fImg, averageCost: fAvg, productKey }
           : c
       );
       const nextTx = transactions.map((t) =>
@@ -615,8 +635,10 @@ export default function TCGVaultApp() {
       notify("Item & Keuangan diperbarui!");
     } else {
       const id = "c_" + Date.now();
+      const detectedLang = detectCardLanguage({ lang: fLang, name: fName, set: fSet, number: fNumber, imageUrl: fImg });
       const newCard = {
         id, tcg: fTcg, cardType: fCat, condition: cond, name: fName.trim(), set: fSet.trim() || "-",
+        number: fNumber.trim(), lang: detectedLang, language: detectedLang,
         quantity: qty, initialQuantity: qty, baseBuyPrice, shippingPerUnit: 0, buyPrice: baseBuyPrice,
         targetPrice, batchId: fBatch, imageUrl: fImg, averageCost: fAvg, productKey, status: "AVAILABLE", date: TODAY,
       };
@@ -761,13 +783,16 @@ export default function TCGVaultApp() {
   const totalExp = transactions.filter((t) => t.type === "EXPENSE").reduce((s, t) => s + t.amount, 0);
   const netProfit = totalInc > 0 ? totalInc - totalExp : 0;
 
-  const isDetailJP = (detailCard?.lang || detailCard?.language || "EN") === "JP";
+  const resolvedDetailLang = detailCard
+    ? detailLangOverride || detectCardLanguage(detailCard)
+    : "EN";
+  const isDetailJP = resolvedDetailLang === "JP";
   const detailSourcesList = isDetailJP
     ? SOURCES.filter((s) => s.id !== "TCGPLAYER")
     : SOURCES.filter((s) => s.id !== "SNKRDUNK");
 
   const fallbackGradePrice = getPriceForGrade(detailCard?.rawPrice || detailCard?.targetPrice || 85000, detailGrade);
-  const activeMarketPrice =
+  const soldMarketPrice =
     detailSource === "SNKRDUNK" && isDetailJP
       ? marketData?.platformMedians?.SNKRDUNK || 0
       : detailSource === "TCGPLAYER" && !isDetailJP
@@ -776,29 +801,58 @@ export default function TCGVaultApp() {
       ? marketData.platformMedians.COLLECTR
       : marketData?.platformMedians?.EBAY || marketData?.marketPriceIdr || fallbackGradePrice;
 
-  const activeTop3 =
+  const listingMarketPrice =
     detailSource === "SNKRDUNK" && isDetailJP
+      ? marketData?.listingMedians?.SNKRDUNK || 0
+      : detailSource === "TCGPLAYER" && !isDetailJP
+      ? marketData?.listingMedians?.TCGPLAYER || marketData?.platformMedians?.TCGPLAYER || 0
+      : detailSource === "EBAY"
+      ? marketData?.listingMedians?.EBAY || 0
+      : marketData?.listingMedians?.ALL || marketData?.listingMedians?.EBAY || 0;
+
+  const lowestActiveListingPrice =
+    detailSource === "SNKRDUNK" && isDetailJP
+      ? marketData?.lowestListingPrice?.SNKRDUNK || 0
+      : detailSource === "TCGPLAYER" && !isDetailJP
+      ? marketData?.lowestListingPrice?.TCGPLAYER || 0
+      : detailSource === "EBAY"
+      ? marketData?.lowestListingPrice?.EBAY || 0
+      : marketData?.lowestListingPrice?.ALL || 0;
+
+  const activeMarketPrice =
+    detailListMode === "LISTING" && detailSource !== "COLLECTR"
+      ? listingMarketPrice
+      : soldMarketPrice;
+
+  const activeTop3 =
+    detailListMode === "LISTING"
+      ? detailSource === "SNKRDUNK" && isDetailJP
+        ? marketData?.snkrdunkListingsTop3 || []
+        : detailSource === "TCGPLAYER" && !isDetailJP
+        ? marketData?.tcgplayerTop3 || []
+        : marketData?.ebayListingsTop3 || []
+      : detailSource === "SNKRDUNK" && isDetailJP
       ? marketData?.snkrdunkTop3 || []
       : detailSource === "TCGPLAYER" && !isDetailJP
       ? marketData?.tcgplayerTop3 || []
       : marketData?.ebayTop3 || [];
 
-  const chartAnchor = activeMarketPrice > 0 ? activeMarketPrice : (marketData?.marketPriceIdr || fallbackGradePrice);
+  const chartAnchor = soldMarketPrice > 0 ? soldMarketPrice : (marketData?.marketPriceIdr || fallbackGradePrice);
   const rawSeries = marketData?.chartSeries?.[chartRange] || marketData?.chartPoints;
   const chartPts =
-    rawSeries && activeMarketPrice > 0 && marketData?.marketPriceIdr > 0 && activeMarketPrice !== marketData.marketPriceIdr
+    rawSeries && chartAnchor > 0 && marketData?.marketPriceIdr > 0 && chartAnchor !== marketData.marketPriceIdr
       ? rawSeries.map((pt: any) => ({
           ...pt,
-          price: Math.round(pt.price * (activeMarketPrice / marketData.marketPriceIdr)),
+          price: Math.round(pt.price * (chartAnchor / marketData.marketPriceIdr)),
         }))
       : rawSeries || [
-    { month: "Jun", price: Math.round(activeMarketPrice * 0.85) },
-    { month: "Jul", price: Math.round(activeMarketPrice * 0.89) },
-    { month: "Agu", price: Math.round(activeMarketPrice * 0.92) },
-    { month: "Sep", price: Math.round(activeMarketPrice * 0.9) },
-    { month: "Okt", price: Math.round(activeMarketPrice * 0.95) },
-    { month: "Nov", price: Math.round(activeMarketPrice * 0.98) },
-    { month: "Des", price: activeMarketPrice },
+    { month: "Jun", price: Math.round(chartAnchor * 0.85) },
+    { month: "Jul", price: Math.round(chartAnchor * 0.89) },
+    { month: "Agu", price: Math.round(chartAnchor * 0.92) },
+    { month: "Sep", price: Math.round(chartAnchor * 0.9) },
+    { month: "Okt", price: Math.round(chartAnchor * 0.95) },
+    { month: "Nov", price: Math.round(chartAnchor * 0.98) },
+    { month: "Des", price: chartAnchor },
   ];
   const maxChartP = Math.max(...chartPts.map((p: any) => p.price), 1);
   const minChartP = Math.min(...chartPts.map((p: any) => p.price)) * 0.9;
@@ -809,16 +863,36 @@ export default function TCGVaultApp() {
   });
   const polylineStr = svgPoints.map((pt: any) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
 
-  const filteredMarketHistory =
+  const sortMarketList = (list: any[], defaultMode: "SOLD" | "LISTING") =>
+    [...list].sort((a: any, b: any) => {
+      if (detailSort === "HIGHEST") return b.price - a.price;
+      if (detailSort === "LOWEST") return a.price - b.price;
+      if (defaultMode === "LISTING") return a.price - b.price;
+      return (b.sortTs || 0) - (a.sortTs || 0);
+    });
+
+  const filteredSoldHistory =
     detailSource === "COLLECTR"
       ? []
-      : (marketData?.history || [])
-          .filter((h: any) => detailSource === "ALL" || h.source === detailSource)
-          .sort((a: any, b: any) => {
-            if (detailSort === "HIGHEST") return b.price - a.price;
-            if (detailSort === "LOWEST") return a.price - b.price;
-            return (b.sortTs || 0) - (a.sortTs || 0);
-          });
+      : sortMarketList(
+          (marketData?.soldHistory || marketData?.history || []).filter(
+            (h: any) => detailSource === "ALL" || h.source === detailSource
+          ),
+          "SOLD"
+        );
+
+  const filteredActiveListings =
+    detailSource === "COLLECTR"
+      ? []
+      : sortMarketList(
+          (marketData?.activeListings || []).filter(
+            (h: any) => detailSource === "ALL" || h.source === detailSource
+          ),
+          "LISTING"
+        );
+
+  const filteredMarketHistory =
+    detailListMode === "LISTING" ? filteredActiveListings : filteredSoldHistory;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -1091,7 +1165,7 @@ export default function TCGVaultApp() {
                 {!searchLoading &&
                   visibleSearchResults.map((c) => {
                     const imgSrc = c.imageUrl || c.image_url || "";
-                    const langTag = c.lang || c.language || "EN";
+                    const langTag = detectCardLanguage(c);
                     const setLabel = c.set || c.set_name || "-";
                     const numLabel = c.number || c.card_number || "";
                     const tcgLabel = c.tcg || "Pokémon";
@@ -1178,9 +1252,18 @@ export default function TCGVaultApp() {
                   <div className="flex-1 min-w-0 space-y-1.5">
                     <div className="flex items-center gap-1.5">
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700">{detailCard.tcg || "Pokémon"}</span>
-                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${isDetailJP ? "bg-rose-100 text-rose-700" : "bg-slate-100 text-slate-700"}`}>
-                        {isDetailJP ? "JP" : "EN"}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextLang: "EN" | "JP" = isDetailJP ? "EN" : "JP";
+                          setDetailLangOverride(nextLang);
+                          setDetailSource("ALL");
+                        }}
+                        title="Klik untuk ganti bahasa EN / JP"
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded transition cursor-pointer ${isDetailJP ? "bg-rose-100 text-rose-700 hover:bg-rose-200" : "bg-slate-100 text-slate-700 hover:bg-slate-200"}`}
+                      >
+                        {isDetailJP ? "JP ⇄" : "EN ⇄"}
+                      </button>
                     </div>
                     <h2 className="text-base font-extrabold leading-snug">{detailCard.name}</h2>
                     <p className="text-xs text-slate-500">
@@ -1227,9 +1310,11 @@ export default function TCGVaultApp() {
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-blue-600 bg-blue-50 px-2 py-0.5 rounded">
+                      <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded ${detailListMode === "LISTING" && detailSource !== "COLLECTR" ? "text-amber-700 bg-amber-50" : "text-blue-600 bg-blue-50"}`}>
                         {detailSource === "COLLECTR"
                           ? `Market Index Collectr (${detailGrade})`
+                          : detailListMode === "LISTING"
+                          ? `Median Listing Aktif ${detailSource === "SNKRDUNK" && isDetailJP ? "SNKRDUNK" : detailSource === "TCGPLAYER" && !isDetailJP ? "TCGplayer" : "eBay"} (${detailGrade})`
                           : detailSource === "TCGPLAYER" && !isDetailJP
                           ? `Market Price TCGplayer (${detailGrade})`
                           : `Median 3 Last Sold ${detailSource === "SNKRDUNK" && isDetailJP ? "SNKRDUNK" : "eBay"} (${detailGrade})`}
@@ -1237,16 +1322,38 @@ export default function TCGVaultApp() {
                       <div className="text-2xl font-black text-slate-900 mt-1">
                         {marketLoading
                           ? "Menghitung..."
-                          : detailSource === "SNKRDUNK" && isDetailJP && activeMarketPrice <= 0
+                          : activeMarketPrice <= 0
                           ? "Belum ada data"
                           : formatIDR(activeMarketPrice)}
                       </div>
+                      {!marketLoading && detailSource !== "COLLECTR" && detailListMode === "LISTING" && lowestActiveListingPrice > 0 && (
+                        <div className="text-[11px] font-semibold text-emerald-700 mt-0.5">
+                          Listing Termurah: {formatIDR(lowestActiveListingPrice)}
+                        </div>
+                      )}
+                      {!marketLoading && detailSource !== "COLLECTR" && detailListMode === "SOLD" && lowestActiveListingPrice > 0 && (
+                        <div className="text-[11px] font-medium text-slate-500 mt-0.5">
+                          Listing Aktif Termurah: <span className="font-bold text-slate-700">{formatIDR(lowestActiveListingPrice)}</span>
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-[11px] text-slate-400">
-                        {detailSource === "SNKRDUNK" && isDetailJP
+                        {detailListMode === "LISTING"
+                          ? detailSource === "SNKRDUNK" && isDetailJP
+                            ? marketData?.isLiveSnkrdunkListings
+                              ? "✓ SNKRDUNK Listing Live"
+                              : "SNKRDUNK JP"
+                            : detailSource === "TCGPLAYER" && !isDetailJP
+                            ? marketData?.isLiveTcgplayer
+                              ? "✓ TCGplayer Live"
+                              : "TCGplayer"
+                            : marketData?.isLiveEbayListings
+                            ? "✓ eBay Listing Live"
+                            : "Belum ada listing"
+                          : detailSource === "SNKRDUNK" && isDetailJP
                           ? marketData?.isLiveSnkrdunk
-                            ? "✓ SNKRDUNK Live"
+                            ? "✓ SNKRDUNK Sold Live"
                             : "SNKRDUNK JP"
                           : detailSource === "TCGPLAYER" && !isDetailJP
                           ? marketData?.isLiveTcgplayer
@@ -1254,8 +1361,8 @@ export default function TCGVaultApp() {
                             : "Estimasi TCGplayer"
                           : marketData?.isLiveEbay
                           ? marketData?.fromCache
-                            ? "✓ eBay Aktual (Cache)"
-                            : "✓ eBay Aktual (Live)"
+                            ? "✓ eBay Sold Aktual (Cache)"
+                            : "✓ eBay Sold Aktual (Live)"
                           : "Estimasi Pasar"}
                       </span>
                       <button
@@ -1285,14 +1392,14 @@ export default function TCGVaultApp() {
                         >
                           Cek TCGplayer <ExternalLink className="w-3 h-3" />
                         </a>
-                      ) : marketData?.ebaySearchUrl ? (
+                      ) : (detailListMode === "LISTING" ? marketData?.ebayListingsUrl : marketData?.ebaySearchUrl) ? (
                         <a
-                          href={marketData.ebaySearchUrl}
+                          href={detailListMode === "LISTING" ? marketData.ebayListingsUrl : marketData.ebaySearchUrl}
                           target="_blank"
                           rel="noreferrer"
                           className="text-[11px] font-bold text-blue-600 hover:underline flex items-center gap-0.5"
                         >
-                          Cek eBay <ExternalLink className="w-3 h-3" />
+                          {detailListMode === "LISTING" ? "Cek Listing eBay" : "Cek eBay Sold"} <ExternalLink className="w-3 h-3" />
                         </a>
                       ) : null}
                     </div>
@@ -1310,13 +1417,17 @@ export default function TCGVaultApp() {
                         >
                           <div className="text-[9px] font-bold text-slate-400">
                             {eItem.source === "SNKRDUNK"
-                              ? `SNKRDUNK #${idx + 1}`
+                              ? detailListMode === "LISTING"
+                                ? `SNKRDUNK List #${idx + 1}`
+                                : `SNKRDUNK Sold #${idx + 1}`
                               : eItem.source === "TCGPLAYER"
                               ? eItem.time
+                              : detailListMode === "LISTING"
+                              ? `eBay Listing #${idx + 1}`
                               : `eBay Sold #${idx + 1}`}
                           </div>
                           <div className="text-xs font-extrabold text-slate-900 mt-0.5">{formatShortIDR(eItem.price)}</div>
-                          <div className="text-[9px] text-slate-500">{eItem.date}</div>
+                          <div className="text-[9px] text-slate-500">{eItem.condition || eItem.date}</div>
                         </a>
                       ))}
                     </div>
@@ -1458,24 +1569,57 @@ export default function TCGVaultApp() {
                   </div>
 
                   <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden divide-y divide-slate-100">
-                    <div className="px-4 py-3 bg-slate-50 flex justify-between items-center text-xs font-bold">
-                      <span>Last Sold Aktual ({detailGrade})</span>
-                      <span className="text-[11px] text-slate-400">{filteredMarketHistory.length} transaksi</span>
+                    <div className="px-4 py-3 bg-slate-50 flex flex-wrap justify-between items-center gap-2 text-xs font-bold">
+                      <div className="flex items-center gap-1 bg-slate-200/75 p-1 rounded-xl">
+                        <button
+                          type="button"
+                          onClick={() => setDetailListMode("SOLD")}
+                          className={`px-3 py-1 rounded-lg text-[11px] font-bold transition flex items-center gap-1.5 ${
+                            detailListMode === "SOLD"
+                              ? "bg-white text-slate-900 shadow-sm"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          <span>List Sold ({detailGrade})</span>
+                          <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${detailListMode === "SOLD" ? "bg-blue-100 text-blue-700" : "bg-slate-300/70 text-slate-600"}`}>
+                            {filteredSoldHistory.length}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDetailListMode("LISTING")}
+                          className={`px-3 py-1 rounded-lg text-[11px] font-bold transition flex items-center gap-1.5 ${
+                            detailListMode === "LISTING"
+                              ? "bg-white text-slate-900 shadow-sm"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          <span>Listing Aktif</span>
+                          <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${detailListMode === "LISTING" ? "bg-amber-100 text-amber-800" : "bg-slate-300/70 text-slate-600"}`}>
+                            {filteredActiveListings.length}
+                          </span>
+                        </button>
+                      </div>
+                      <span className="text-[11px] text-slate-400">
+                        {filteredMarketHistory.length} {detailListMode === "LISTING" ? "listing" : "transaksi"}
+                      </span>
                     </div>
                     {detailSource === "COLLECTR" ? (
                       <div className="p-6 text-center space-y-1">
                         <p className="text-xs font-bold text-slate-900">
-                          Collectr Market Index: {formatIDR(marketData?.collectrMarketIdr || activeMarketPrice)}
+                          Collectr Market Index: {formatIDR(marketData?.collectrMarketIdr || soldMarketPrice)}
                         </p>
                         <p className="text-[11px] text-slate-500">
-                          Collectr hanya menyediakan harga market agregat (bukan daftar transaksi last sold).
+                          Collectr hanya menyediakan harga market agregat (bukan daftar transaksi last sold / listing).
                         </p>
                       </div>
                     ) : filteredMarketHistory.length === 0 ? (
                       <div className="p-6 text-center text-xs text-slate-500 space-y-2">
                         <p>
-                          {detailSource === "TCGPLAYER"
-                            ? `TCGplayer tidak menyediakan riwayat sold publik untuk grade ${detailGrade} (hanya harga market index).`
+                          {detailSource === "TCGPLAYER" && detailListMode === "SOLD"
+                            ? `TCGplayer tidak menyediakan riwayat sold publik untuk grade ${detailGrade} (pilih tab Listing Aktif untuk melihat harga listing TCGplayer).`
+                            : detailListMode === "LISTING"
+                            ? `Belum ada listing aktif live di ${detailSource === "SNKRDUNK" ? "SNKRDUNK" : detailSource === "TCGPLAYER" ? "TCGplayer" : "eBay"} untuk grade ${detailGrade}.`
                             : `Belum ada data transaksi sold live di ${detailSource === "SNKRDUNK" ? "SNKRDUNK" : "eBay"} untuk grade ${detailGrade}.`}
                         </p>
                         {detailSource === "SNKRDUNK" && marketData?.snkrdunkUrl ? (
@@ -1485,7 +1629,7 @@ export default function TCGVaultApp() {
                             rel="noreferrer"
                             className="inline-flex items-center gap-1 text-rose-600 font-bold hover:underline"
                           >
-                            Lihat Trading History di SNKRDUNK <ExternalLink className="w-3 h-3" />
+                            Lihat {detailListMode === "LISTING" ? "Listing Aktif" : "Trading History"} di SNKRDUNK <ExternalLink className="w-3 h-3" />
                           </a>
                         ) : detailSource === "TCGPLAYER" && marketData?.tcgplayerUrl ? (
                           <a
@@ -1496,28 +1640,28 @@ export default function TCGVaultApp() {
                           >
                             Buka Halaman Kartu di TCGplayer <ExternalLink className="w-3 h-3" />
                           </a>
-                        ) : marketData?.ebaySearchUrl ? (
+                        ) : (detailListMode === "LISTING" ? marketData?.ebayListingsUrl : marketData?.ebaySearchUrl) ? (
                           <a
-                            href={marketData.ebaySearchUrl}
+                            href={detailListMode === "LISTING" ? marketData.ebayListingsUrl : marketData.ebaySearchUrl}
                             target="_blank"
                             rel="noreferrer"
                             className="inline-flex items-center gap-1 text-blue-600 font-bold hover:underline"
                           >
-                            Lihat langsung di eBay Sold <ExternalLink className="w-3 h-3" />
+                            {detailListMode === "LISTING" ? "Lihat Listing Aktif di eBay" : "Lihat langsung di eBay Sold"} <ExternalLink className="w-3 h-3" />
                           </a>
                         ) : null}
                       </div>
                     ) : (
                       filteredMarketHistory.map((h: any, idx: number) => (
                         <div
-                          key={idx}
+                          key={h.id || idx}
                           className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50 transition"
                         >
                           {h.imageUrl && (
                             <button
                               type="button"
                               onClick={() => setZoomedImg(upgradeCardImage(h.imageUrl))}
-                              title="Klik untuk perbesar foto listing eBay"
+                              title="Klik untuk perbesar foto listing"
                               className="w-11 h-14 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 cursor-zoom-in"
                             >
                               <img
@@ -1535,8 +1679,16 @@ export default function TCGVaultApp() {
                             className="min-w-0 flex-1 flex items-center justify-between gap-3"
                           >
                             <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 mb-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
                                 <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${getSourceBadge(h.source)}`}>{h.source}</span>
+                                <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${h.listingType === "LISTING" ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-700"}`}>
+                                  {h.listingType === "LISTING" ? "LISTING" : "SOLD"}
+                                </span>
+                                {h.condition && (
+                                  <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                    {h.condition}
+                                  </span>
+                                )}
                                 <span className="text-[10px] text-slate-400">{h.date} · {h.time}</span>
                               </div>
                               <p className="text-xs font-medium text-blue-600 truncate flex items-center gap-1">
