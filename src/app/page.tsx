@@ -939,30 +939,12 @@ export default function TCGVaultApp() {
       ];
     }
 
-    // Mode LISTING AKTIF: plot live active listings (sorted low -> high / chronological)
-    if (detailListMode === "LISTING") {
-      const liveLists = [...filteredActiveListings]
-        .filter((l: any) => Number(l.price) > 0)
-        .sort((a: any, b: any) => a.price - b.price);
-      if (liveLists.length === 0) return [];
-      if (liveLists.length === 1) {
-        return [
-          { month: "Listing #1", price: liveLists[0].price, tag: "Listing Aktif" },
-          { month: todayWibLabel, price: liveLists[0].price, tag: "Hari Ini" },
-        ];
-      }
-      const sampled = liveLists.slice(0, 8);
-      return sampled.map((item: any, idx: number) => ({
-        month: idx === sampled.length - 1 ? todayWibLabel : `List #${idx + 1}`,
-        price: item.price,
-        tag: item.condition ? `Listing (${item.condition})` : "Listing Aktif",
-      }));
-    }
-
-    // Mode LIST SOLD:
+    // Unified real chronological trend for BOTH List Sold AND Listing Aktif:
     // - 1M (Bulan Ini): daily actual Sold transactions in the last 30 days + Hari Ini (WIB)
     // - 3M (3 Bulan): real 90-day historicalChart (VGPC.chart_data) + recent Sold + Hari Ini (WIB)
     // - 1Y (1 Tahun): real 12-month historicalChart (VGPC.chart_data) + recent Sold + Hari Ini (WIB)
+    // Today's rightmost point updates live to Median Last Sold (in SOLD mode) or Median Listing Aktif (in LISTING mode)!
+    const isListingChartMode = detailListMode === "LISTING";
     const validSold = [...filteredSoldHistory]
       .filter((s: any) => Number(s.price) > 0)
       .sort((a: any, b: any) => (a.sortTs || 0) - (b.sortTs || 0));
@@ -997,13 +979,29 @@ export default function TCGVaultApp() {
     };
 
     const liveListingRef =
-      filteredActiveListings.length > 0 ? filteredActiveListings[0].price : 0;
-    const todayPrice =
-      soldMarketPrice > 0
-        ? soldMarketPrice
-        : liveListingRef > 0
-        ? liveListingRef
-        : validSold[validSold.length - 1]?.price || 0;
+      listingMarketPrice > 0
+        ? listingMarketPrice
+        : filteredActiveListings.length > 0
+        ? filteredActiveListings[0].price
+        : 0;
+
+    if (isListingChartMode && liveListingRef <= 0 && filteredActiveListings.length === 0) {
+      return [];
+    }
+
+    const todayPrice = isListingChartMode
+      ? liveListingRef
+      : soldMarketPrice > 0
+      ? soldMarketPrice
+      : liveListingRef > 0
+      ? liveListingRef
+      : validSold[validSold.length - 1]?.price || 0;
+
+    const todayTag = isListingChartMode
+      ? "Hari Ini (Listing Aktif)"
+      : soldMarketPrice > 0
+      ? "Hari Ini (Median Sold)"
+      : "Hari Ini (Listing)";
 
     // 3M & 1Y: blend real historical price points across the full 90d / 365d window + latest Sold + Hari Ini
     if (chartRange === "3M" || chartRange === "1Y") {
@@ -1084,12 +1082,12 @@ export default function TCGVaultApp() {
             ts: nowTs,
             month: todayWibLabel,
             price: todayPrice,
-            tag: soldMarketPrice > 0 ? "Hari Ini (Median)" : "Hari Ini (Listing)",
+            tag: todayTag,
           });
         } else {
           lastPt.month = todayWibLabel;
           lastPt.price = todayPrice;
-          lastPt.tag = "Hari Ini (Median)";
+          lastPt.tag = todayTag;
         }
       }
 
@@ -1149,11 +1147,12 @@ export default function TCGVaultApp() {
           ts: nowTs,
           month: todayWibLabel,
           price: todayPrice,
-          tag:
-            soldMarketPrice > 0
-              ? "Hari Ini (Median)"
-              : "Hari Ini (Listing)",
+          tag: todayTag,
         });
+      } else {
+        lastPt.month = todayWibLabel;
+        lastPt.price = todayPrice;
+        lastPt.tag = todayTag;
       }
     }
 

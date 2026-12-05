@@ -695,10 +695,14 @@ function parseSerpDate(
     }
   }
 
-  const ts = Date.now() - fallbackIdx * 86400000;
+  // For active listings without an explicit sold date, use today's WIB date (never fake past dates!)
+  const now = Date.now();
+  const todayWib = new Date(now).toLocaleDateString("en-CA", {
+    timeZone: "Asia/Jakarta",
+  });
   return {
-    dateStr: new Date(ts).toISOString().slice(0, 10),
-    ts,
+    dateStr: todayWib,
+    ts: now - fallbackIdx * 1000,
     hasExplicitSoldDate: false,
   };
 }
@@ -2065,21 +2069,22 @@ async function enrichAndVerifyEbayItems(
       }
 
       // Step 2: Use SerpApi engine=ebay_product (reliable from Vercel, cached 12h in Supabase)
-      // for up to the top 6 sold items when photo is still missing, or top 4 RAW items needing condition verification
+      // for up to the top 10 sold items when photo is still missing, or top 4 RAW items needing condition verification
       const shouldUseSerpProduct =
         Boolean(serpKey) &&
-        ((needPhoto && !photoUrl && idx < 6) || (isRaw && !photoUrl && idx < 4));
+        ((needPhoto && !photoUrl && idx < 10) || (isRaw && !photoUrl && idx < 4));
 
       if (shouldUseSerpProduct) {
         try {
           const params = new URLSearchParams({
             engine: "ebay_product",
+            ebay_domain: "ebay.com",
             product_id: itemId,
             api_key: serpKey,
           });
           const res = await fetch(
             `https://serpapi.com/search.json?${params.toString()}`,
-            { signal: AbortSignal.timeout(5500) }
+            { signal: AbortSignal.timeout(6500) }
           );
           if (res.ok) {
             const json = await res.json().catch(() => null);
@@ -2100,17 +2105,51 @@ async function enrichAndVerifyEbayItems(
               }
 
               // Extract real unique listing photo from SerpApi ebay_product
+              // Note: pr.media[0].image is an ARRAY of { link, size } objects (e.g. s-l140, s-l500, s-l1600)!
               if (!photoUrl) {
+                let foundImg = "";
                 const media = Array.isArray(pr.media)
-                  ? (pr.media as Record<string, Record<string, string>>[])
+                  ? (pr.media as Record<string, unknown>[])
                   : [];
-                const mediaImg =
-                  media[0]?.image?.link ||
-                  media[0]?.thumbnail?.link ||
-                  (typeof pr.thumbnail === "string" ? pr.thumbnail : "") ||
-                  "";
-                if (mediaImg) {
-                  photoUrl = upgradeThumbUrl(mediaImg);
+                for (const mItem of media) {
+                  const imgField = mItem?.image;
+                  if (Array.isArray(imgField) && imgField.length > 0) {
+                    const lastObj = imgField[imgField.length - 1] as Record<string, unknown>;
+                    const firstObj = imgField[0] as Record<string, unknown>;
+                    const linkVal = String(lastObj?.link || firstObj?.link || "");
+                    if (linkVal) {
+                      foundImg = linkVal;
+                      break;
+                    }
+                  } else if (imgField && typeof imgField === "object") {
+                    const linkVal = String((imgField as Record<string, unknown>).link || "");
+                    if (linkVal) {
+                      foundImg = linkVal;
+                      break;
+                    }
+                  }
+                  const thumbField = mItem?.thumbnail;
+                  if (thumbField && typeof thumbField === "object") {
+                    const linkVal = String((thumbField as Record<string, unknown>).link || "");
+                    if (linkVal) {
+                      foundImg = linkVal;
+                      break;
+                    }
+                  }
+                }
+                if (!foundImg && typeof pr.thumbnail === "string" && pr.thumbnail) {
+                  foundImg = pr.thumbnail;
+                }
+                // Last-resort regex scan on product_results JSON for any genuine i.ebayimg.com/images/g/ URL
+                if (!foundImg) {
+                  const rawPrStr = JSON.stringify(pr);
+                  const imgRx = rawPrStr.match(
+                    /https:\/\/i\.ebayimg\.com\/(?:thumbs\/)?images\/g\/[A-Za-z0-9~_-]+\/s-l\d+\.(?:jpg|jpeg|png|webp)/i
+                  );
+                  if (imgRx?.[0]) foundImg = imgRx[0];
+                }
+                if (foundImg) {
+                  photoUrl = upgradeThumbUrl(foundImg);
                 }
               }
             }
@@ -2533,8 +2572,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v21 so eBay CDN + SerpApi ebay_product Sold photos populate immediately
-  const cacheKey = `v21|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v22 so fixed SerpApi ebay_product media[] array extraction populates Sold photos
+  const cacheKey = `v22|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
@@ -2824,6 +2863,8 @@ export async function GET(req: NextRequest) {
       pcSoldCount: pcData.sales.length,
       directEbaySoldCount: directEbaySold.length,
       filteredSoldCount: liveEbaySold.length,
+      soldWithItemIdCount: liveEbaySold.filter((s) => Boolean(extractEbayItemId(s.url))).length,
+      soldWithPhotoCount: liveEbaySold.filter((s) => Boolean(s.imageUrl)).length,
       filteredListingsCount: liveEbayListings.length,
       snkrdunkSoldCount: snkrdunkSold.length,
       snkrdunkListingsCount: snkrdunkListings.length,
