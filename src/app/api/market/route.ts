@@ -999,7 +999,9 @@ async function fetchDirectEbaySoldHtml(
         b.match(/role="heading"[^>]*>([\s\S]*?)<\/span>/i);
       const priceM = b.match(/class="s-item__price"[^>]*>([\s\S]*?)<\/span>/i);
       const linkM = b.match(/href="(https:\/\/www\.ebay\.com\/itm\/[^"?#]+)/i);
-      const imgM = b.match(/src="(https:\/\/i\.ebayimg\.com\/images\/g\/[^"]+)"/i);
+      const imgM =
+        b.match(/(?:data-src|src)="(https:\/\/i\.ebayimg\.com\/(?:thumbs\/)?images\/g\/[^"]+)"/i) ||
+        b.match(/(?:data-src|src)="(\/\/i\.ebayimg\.com\/[^"]+)"/i);
       const dateM = b.match(/Sold\s+([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})/i);
       const condM = b.match(/class="SECONDARY_INFO"[^>]*>([\s\S]*?)<\/span>/i);
 
@@ -1041,8 +1043,10 @@ async function fetchDirectEbaySoldHtml(
         date: dateStr,
         time: "eBay Sold",
         sortTs: ts,
-        url: linkM[1],
-        imageUrl: imgM ? upgradeThumbUrl(imgM[1]) : "",
+        url: `${linkM[1]}?nordt=true&orig_cvip=true`,
+        imageUrl: imgM
+          ? upgradeThumbUrl(imgM[1].startsWith("//") ? `https:${imgM[1]}` : imgM[1])
+          : "",
         isLive: true,
       });
     }
@@ -1971,11 +1975,25 @@ function parsePriceChartingTable(
       coreTokens.some((t) => titleLower.includes(t));
     if (!hasMatch) continue;
 
-    // Extract actual row-specific thumbnail ONLY if PriceCharting HTML has one (never reuse another listing's photo!)
-    const rowImgM = rowBody.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/i);
+    // Extract actual row-specific thumbnail from PriceCharting HTML (supports lazy data-src, protocol-relative //, and i.ebayimg.com)
+    const rowImgM =
+      rowBody.match(
+        /(?:data-src|data-original|data-lazy|src)=["']((?:https?:)?\/\/(?:i\.ebayimg\.com|storage\.googleapis\.com\/images\.pricecharting\.com)[^"']+)["']/i
+      ) ||
+      rowBody.match(
+        /<img[^>]+(?:data-src|src)=["'](https?:\/\/[^"']+)["']/i
+      );
+    const rawThumbUrl = rowImgM?.[1]
+      ? rowImgM[1].startsWith("//")
+        ? `https:${rowImgM[1]}`
+        : rowImgM[1]
+      : "";
     const rowThumb =
-      rowImgM?.[1] && !/pricecharting\.com\/images\/(ebay|tcgplayer|icon)/i.test(rowImgM[1])
-        ? upgradeThumbUrl(rowImgM[1])
+      rawThumbUrl &&
+      !/pricecharting\.com\/images\/(ebay|tcgplayer|icon|logo|placeholder|no-image)/i.test(
+        rawThumbUrl
+      )
+        ? upgradeThumbUrl(rawThumbUrl)
         : "";
 
     const itemUrl = extractDirectItemUrl(
@@ -2007,18 +2025,26 @@ function parsePriceChartingTable(
   return sales;
 }
 
-// Fast non-blocking eBay item page condition verifier for RAW:
-// Catches slabs like "Graded - AGS 8" or "PSA 3" whose title omits any grader name!
-async function verifyRawEbayItemsNotGraded(
-  items: HistoryItem[]
+// Fast parallel eBay item page enricher + RAW condition verifier:
+// 1. For RAW: catches unlabeled slabs like "Graded - AGS 8" or "PSA 3" whose title omits any grader name
+// 2. For SOLD (both RAW & Graded): extracts each sold listing's OWN unique real photo (og:image / i.ebayimg.com)
+async function enrichAndVerifyEbayItems(
+  items: HistoryItem[],
+  isRaw: boolean,
+  fetchPhotos: boolean,
+  maxCheck = 12
 ): Promise<HistoryItem[]> {
   if (items.length === 0) return items;
-  const toCheck = items.slice(0, 8);
-  const rest = items.slice(8);
+  const toCheck = items.slice(0, maxCheck);
+  const rest = items.slice(maxCheck);
 
   const checks = await Promise.all(
     toCheck.map(async (item) => {
       if (!/^https?:\/\/(?:www\.)?ebay\.com\/itm\//i.test(item.url)) {
+        return { item, keep: true };
+      }
+      const needPhoto = fetchPhotos && !item.imageUrl;
+      if (!isRaw && !needPhoto) {
         return { item, keep: true };
       }
       try {
@@ -2028,19 +2054,47 @@ async function verifyRawEbayItemsNotGraded(
               "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             "Accept-Language": "en-US,en;q=0.9",
           },
-          signal: AbortSignal.timeout(2200),
+          signal: AbortSignal.timeout(2500),
         });
         if (!res.ok) return { item, keep: true };
         const html = await res.text();
-        // Check eBay's Condition field & Item Specifics for graded slab indicators
-        const isGradedOnPage =
-          /Condition[\s\S]{0,160}?\bGraded\s*[-:]/i.test(html) ||
-          /"conditionDisplayName"\s*:\s*"Graded/i.test(html) ||
-          /"Graded"\s*:\s*"Yes"/i.test(html) ||
-          /Professional\s+Grader[\s\S]{0,120}?\b(PSA|BGS|CGC|SGC|ARS|AGS|ACE|TAG|CSG|GMA|HGA|Beckett)\b/i.test(
-            html
-          );
-        return { item, keep: !isGradedOnPage };
+
+        // 1. If RAW, check eBay's Condition field & Item Specifics for hidden graded slabs
+        if (isRaw) {
+          const isGradedOnPage =
+            /Condition[\s\S]{0,160}?\bGraded\s*[-:]/i.test(html) ||
+            /"conditionDisplayName"\s*:\s*"Graded/i.test(html) ||
+            /"Graded"\s*:\s*"Yes"/i.test(html) ||
+            /Professional\s+Grader[\s\S]{0,120}?\b(PSA|BGS|CGC|SGC|ARS|AGS|ACE|TAG|CSG|GMA|HGA|Beckett)\b/i.test(
+              html
+            );
+          if (isGradedOnPage) {
+            return { item, keep: false };
+          }
+        }
+
+        // 2. Extract this specific sold listing's own real photo from eBay HTML
+        let updatedItem = item;
+        if (needPhoto) {
+          const ogImg =
+            html.match(
+              /<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["'](https:\/\/i\.ebayimg\.com\/[^"']+)["']/i
+            ) ||
+            html.match(
+              /<meta[^>]+content=["'](https:\/\/i\.ebayimg\.com\/[^"']+)["'][^>]+(?:property|name)=["'](?:og:image|twitter:image)["']/i
+            ) ||
+            html.match(
+              /(https:\/\/i\.ebayimg\.com\/images\/g\/[A-Za-z0-9~_-]+\/s-l(?:1600|1200|800|500|400|300)\.(?:jpg|jpeg|png|webp))/i
+            );
+          if (ogImg?.[1]) {
+            updatedItem = {
+              ...item,
+              imageUrl: upgradeThumbUrl(ogImg[1]),
+            };
+          }
+        }
+
+        return { item: updatedItem, keep: true };
       } catch {
         return { item, keep: true };
       }
@@ -2410,8 +2464,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v19 so separated TCGplayer/eBay sold rows, original eBay sold links, and unique photos take effect immediately
-  const cacheKey = `v19|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v20 so real per-item Sold listing photos are fetched & cached
+  const cacheKey = `v20|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
@@ -2578,13 +2632,15 @@ export async function GET(req: NextRequest) {
     gradePrices
   ).sort((a, b) => a.price - b.price);
 
-  // For RAW: run fast parallel eBay item-page check to strip unlabeled slabs (e.g. "Graded - AGS 8", "PSA 3")
-  const [liveEbaySold, liveEbayListings] = parsedGradeForUrl.isRaw
-    ? await Promise.all([
-        verifyRawEbayItemsNotGraded(rawFilteredEbaySold),
-        verifyRawEbayItemsNotGraded(rawFilteredEbayListings),
-      ])
-    : [rawFilteredEbaySold, rawFilteredEbayListings];
+  // Run fast parallel eBay item-page enricher:
+  // - Always fetch each eBay SOLD item's own real unique photo (up to 15 newest sold items)
+  // - For RAW: also strip hidden graded slabs (e.g. "Graded - AGS 8", "PSA 3") on both Sold & Listings
+  const [liveEbaySold, liveEbayListings] = await Promise.all([
+    enrichAndVerifyEbayItems(rawFilteredEbaySold, parsedGradeForUrl.isRaw, true, 15),
+    parsedGradeForUrl.isRaw
+      ? enrichAndVerifyEbayItems(rawFilteredEbayListings, true, false, 8)
+      : Promise.resolve(rawFilteredEbayListings),
+  ]);
 
   // 3. Assemble SNKRDUNK Sold & Active Listings (JP only, outlier-protected)
   const snkrdunkSold =
