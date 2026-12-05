@@ -173,7 +173,6 @@ export default function TCGVaultApp() {
   const [detailGrade, setDetailGrade] = useState("RAW");
   const [detailSource, setDetailSource] = useState("ALL");
   const [detailListMode, setDetailListMode] = useState<"SOLD" | "LISTING">("SOLD");
-  const [detailLangOverride, setDetailLangOverride] = useState<"EN" | "JP" | null>(null);
   const [detailSort, setDetailSort] = useState("NEWEST");
   const [chartRange, setChartRange] = useState<"1M" | "3M" | "1Y">("3M");
   const [hoveredChartIdx, setHoveredChartIdx] = useState<number | null>(null);
@@ -483,13 +482,13 @@ export default function TCGVaultApp() {
     return true;
   });
 
-  // Fetch Market Data saat buka detail / ganti grade / ganti bahasa (with instant client cache)
+  // Fetch Market Data saat buka detail / ganti grade (with instant client cache)
   useEffect(() => {
     if (page !== "detail" || !detailCard) return;
     let cancelled = false;
     async function loadMarket() {
       const rawBase = detailCard.rawPrice || detailCard.targetPrice || 0;
-      const lang = detailLangOverride || detectCardLanguage(detailCard);
+      const lang = detectCardLanguage(detailCard);
       const setParam = detailCard.set || detailCard.set_name || "";
       const numParam = detailCard.number || detailCard.card_number || "";
       const mKey = `${(detailCard.name || "").toLowerCase()}|${setParam.toLowerCase()}|${numParam.toLowerCase()}|${detailGrade}|${lang}`;
@@ -519,7 +518,7 @@ export default function TCGVaultApp() {
     }
     loadMarket();
     return () => { cancelled = true; };
-  }, [page, detailCard, detailGrade, detailLangOverride, marketRefreshTick]);
+  }, [page, detailCard, detailGrade, marketRefreshTick]);
 
   function openDetail(card: any, origin: "search" | "collection" | "home", initialGrade = "RAW") {
     savedScrollYRef.current = window.scrollY;
@@ -528,7 +527,6 @@ export default function TCGVaultApp() {
     setDetailGrade(initialGrade);
     setDetailSource("ALL");
     setDetailListMode("SOLD");
-    setDetailLangOverride(null);
     setChartRange("3M");
     setHoveredChartIdx(null);
     setMarketData(null);
@@ -583,7 +581,7 @@ export default function TCGVaultApp() {
       ex
         ? detectCardLanguage(ex)
         : prefill
-        ? detailLangOverride || detectCardLanguage(prefill)
+        ? detectCardLanguage(prefill)
         : "EN"
     );
     setFQty(ex ? String(ex.quantity) : "1");
@@ -823,18 +821,18 @@ export default function TCGVaultApp() {
   const totalExp = transactions.filter((t) => t.type === "EXPENSE").reduce((s, t) => s + t.amount, 0);
   const netProfit = totalInc > 0 ? totalInc - totalExp : 0;
 
-  const resolvedDetailLang = detailCard
-    ? detailLangOverride || detectCardLanguage(detailCard)
-    : "EN";
+  const resolvedDetailLang = detailCard ? detectCardLanguage(detailCard) : "EN";
   const isDetailJP = resolvedDetailLang === "JP";
   const detailSourcesList = isDetailJP
     ? SOURCES.filter((s) => s.id !== "TCGPLAYER")
     : SOURCES.filter((s) => s.id !== "SNKRDUNK");
 
   const fallbackGradePrice = getPriceForGrade(detailCard?.rawPrice || detailCard?.targetPrice || 85000, detailGrade);
+  const snkrdunkHasSold = Boolean(marketData?.platformMedians?.SNKRDUNK > 0);
+  const snkrdunkHasListing = Boolean(marketData?.listingMedians?.SNKRDUNK > 0);
   const soldMarketPrice =
     detailSource === "SNKRDUNK" && isDetailJP
-      ? marketData?.platformMedians?.SNKRDUNK || 0
+      ? marketData?.platformMedians?.SNKRDUNK || marketData?.listingMedians?.SNKRDUNK || 0
       : detailSource === "TCGPLAYER" && !isDetailJP
       ? marketData?.platformMedians?.TCGPLAYER || fallbackGradePrice
       : detailSource === "COLLECTR" && marketData?.platformMedians?.COLLECTR
@@ -1292,18 +1290,9 @@ export default function TCGVaultApp() {
                   <div className="flex-1 min-w-0 space-y-1.5">
                     <div className="flex items-center gap-1.5">
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700">{detailCard.tcg || "Pokémon"}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextLang: "EN" | "JP" = isDetailJP ? "EN" : "JP";
-                          setDetailLangOverride(nextLang);
-                          setDetailSource("ALL");
-                        }}
-                        title="Klik untuk ganti bahasa EN / JP"
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded transition cursor-pointer ${isDetailJP ? "bg-rose-100 text-rose-700 hover:bg-rose-200" : "bg-slate-100 text-slate-700 hover:bg-slate-200"}`}
-                      >
-                        {isDetailJP ? "JP ⇄" : "EN ⇄"}
-                      </button>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${isDetailJP ? "bg-rose-100 text-rose-700" : "bg-slate-100 text-slate-700"}`}>
+                        {isDetailJP ? "JP" : "EN"}
+                      </span>
                     </div>
                     <h2 className="text-base font-extrabold leading-snug">{detailCard.name}</h2>
                     <p className="text-xs text-slate-500">
@@ -1355,6 +1344,8 @@ export default function TCGVaultApp() {
                           ? `Market Index Collectr (${detailGrade})`
                           : detailListMode === "LISTING"
                           ? `Median Listing Aktif ${detailSource === "SNKRDUNK" && isDetailJP ? "SNKRDUNK" : detailSource === "TCGPLAYER" && !isDetailJP ? "TCGplayer" : "eBay"} (${detailGrade})`
+                          : detailSource === "SNKRDUNK" && isDetailJP && !snkrdunkHasSold && snkrdunkHasListing
+                          ? `Harga Listing SNKRDUNK (${detailGrade})`
                           : detailSource === "TCGPLAYER" && !isDetailJP
                           ? `Market Price TCGplayer (${detailGrade})`
                           : `Median 3 Last Sold ${detailSource === "SNKRDUNK" && isDetailJP ? "SNKRDUNK" : "eBay"} (${detailGrade})`}

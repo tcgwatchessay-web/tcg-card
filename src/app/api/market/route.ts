@@ -391,7 +391,7 @@ function cleanCardName(name: string, number: string): string {
     .replace(/\(secret\)/gi, "")
     .replace(/\(full art\)/gi, "")
     .replace(/\(alternate art\)/gi, "")
-    .replace(/\((?:sar|sr|ur|ar|sir|ir|jp|jpn)\)/gi, "")
+    .replace(/\((?:sp|sp\s*card|parallel|alt\s*art|sar|sr|ur|ar|sir|ir|sec|manga|jp|jpn|aa)\)/gi, "")
     .trim();
 
   const cleanNum = cleanNumber(number);
@@ -754,11 +754,19 @@ async function fetchSerpApiEbayListings(
     return { listings: [], soldFromSerp: [], rawCount: 0, error: "SERPAPI_KEY_MISSING" };
   }
 
+  const parsedGrade = parseTargetGrade(targetGrade);
+  // eBay native condition IDs for CCG Individual Cards (_sacat=183454):
+  // 4000 = Ungraded (RAW only, filters out slabs even when title omits "PSA"!)
+  // 2750 = Graded (Slabs only)
+  const ebayConditionId = parsedGrade.isRaw ? "4000" : "2750";
+
   const callSerp = async (extra: Record<string, string>) => {
     const params = new URLSearchParams({
       engine: "ebay",
       ebay_domain: "ebay.com",
       _nkw: query,
+      _sacat: "183454",
+      LH_ItemCondition: ebayConditionId,
       _ipg: "50",
       _sop: "12", // Best Match for accurate card relevance
       ...extra,
@@ -773,7 +781,21 @@ async function fetchSerpApiEbayListings(
   };
 
   try {
-    const result = await callSerp({});
+    let result = await callSerp({});
+
+    // If strict category+condition returned 0 organic results (e.g. seller listed outside 183454),
+    // retry with LH_ItemCondition only (still enforcing Ungraded=4000 vs Graded=2750!)
+    if (
+      result.ok &&
+      !result.json?.error &&
+      (!Array.isArray(result.json?.organic_results) ||
+        result.json.organic_results.length === 0)
+    ) {
+      const retry = await callSerp({ _sacat: "" });
+      if (retry.ok && !retry.json?.error) {
+        result = retry;
+      }
+    }
 
     if (!result.ok) {
       const msg = result.json?.error || `HTTP_${result.status}`;
@@ -793,7 +815,6 @@ async function fetchSerpApiEbayListings(
       : [];
     const listings: HistoryItem[] = [];
     const soldFromSerp: HistoryItem[] = [];
-    const parsedGrade = parseTargetGrade(targetGrade);
 
     const processItems = (
       rawList: unknown[],
@@ -808,6 +829,9 @@ async function fetchSerpApiEbayListings(
         const thumb = upgradeThumbUrl(String(item.thumbnail || ""));
         const priceUsd = extractSerpPriceUsd(item);
 
+        // Must be a genuine eBay link (never external redirect)
+        if (!link || !/^https?:\/\/(?:www\.)?ebay\./i.test(link) || priceUsd <= 0) continue;
+
         const conditionText = String(item.condition || "");
         const subtitleText = String(item.subtitle || "");
         const extText = Array.isArray(item.extensions)
@@ -815,10 +839,23 @@ async function fetchSerpApiEbayListings(
           : "";
         const extraMeta = `${conditionText} ${subtitleText} ${extText}`.trim();
 
-        if (!link || priceUsd <= 0) continue;
-
-        // Extra hard check on eBay structured condition field for RAW
-        if (parsedGrade.isRaw && /\bgraded\b/i.test(conditionText)) continue;
+        // Hard condition guard:
+        // - For RAW: reject if eBay says "Graded" OR if condition explicitly mentions a grade/slab
+        if (parsedGrade.isRaw) {
+          if (/\bgraded\b/i.test(conditionText) || isGradedText(conditionText)) continue;
+          // If eBay explicitly provided a condition string, reject suspicious non-raw strings
+          if (
+            conditionText &&
+            !/\b(ungraded|near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|excellent|played|mint|used|pre-owned|open\s*box|brand\s*new|new)\b/i.test(
+              conditionText
+            )
+          ) {
+            continue;
+          }
+        } else {
+          // - For GRADED: reject if eBay explicitly says "Ungraded"
+          if (/\bungraded\b/i.test(conditionText)) continue;
+        }
 
         if (
           !matchesCardIdentityAndGrade(
@@ -1265,34 +1302,100 @@ async function fetchRealSnkrdunkData(
     }
   }
 
-  // Step B: SerpApi Google search on site:snkrdunk.com to locate the exact verified apparel ID
+  // Step B: SerpApi Google search on site:snkrdunk.com (bypasses Cloudflare on Vercel!)
   const serpVerifiedListings: HistoryItem[] = [];
-  if (!apparelId && process.env.SERPAPI_KEY) {
-    try {
-      const qParts = [
-        "site:snkrdunk.com/en/apparels OR site:snkrdunk.com/apparels",
-        `"${englishBaseName}"`,
-        cleanNum ? `"${cleanNum}"` : shortNum,
-        setCode,
-      ].filter(Boolean);
-      const params = new URLSearchParams({
-        engine: "google",
-        q: qParts.join(" "),
-        num: "8",
-        api_key: process.env.SERPAPI_KEY,
-      });
-      const res = await fetch(
-        `https://serpapi.com/search.json?${params.toString()}`,
-        { signal: AbortSignal.timeout(6000) }
+  const serpVerifiedSold: HistoryItem[] = [];
+  if (process.env.SERPAPI_KEY) {
+    const parsedTarget = parseTargetGrade(grade);
+    const cleanNumForSearch = cleanNum || shortNum;
+    const googleQueries: string[] = [
+      [
+        "site:snkrdunk.com",
+        englishBaseName,
+        cleanNumForSearch,
+        !parsedTarget.isRaw ? `"${grade}"` : "",
+      ]
+        .filter(Boolean)
+        .join(" "),
+    ];
+    // Secondary query using JP name or card code if English name differs on SNKRDUNK JP pages
+    if (
+      (rawJpName && rawJpName !== englishBaseName) ||
+      (cleanNumForSearch && cleanNumForSearch.includes("-"))
+    ) {
+      googleQueries.push(
+        [
+          "site:snkrdunk.com",
+          rawJpName !== englishBaseName ? rawJpName : cleanNumForSearch,
+          cleanNumForSearch,
+          !parsedTarget.isRaw ? grade : "",
+        ]
+          .filter(Boolean)
+          .join(" ")
       );
-      if (res.ok) {
+    }
+
+    const extractSerpGooglePriceIdr = (
+      r: Record<string, unknown>,
+      combinedText: string
+    ): number => {
+      // 1. Check SerpApi structured rich_snippet price first
+      const rich = r.rich_snippet as Record<string, Record<string, Record<string, unknown>>> | undefined;
+      const extTop = rich?.top?.detected_extensions;
+      const extBot = rich?.bottom?.detected_extensions;
+      const extPrice = Number(extTop?.price || extBot?.price || 0);
+      const extCurr = String(extTop?.currency || extBot?.currency || "").toUpperCase();
+      if (extPrice > 0) {
+        if (extCurr === "JPY" || extCurr === "¥" || extPrice >= 500) {
+          return Math.round(extPrice * jpyToIdr);
+        }
+        if (extPrice >= 3) {
+          return Math.round(extPrice * usdToIdr);
+        }
+      }
+
+      // 2. Parse explicit price in title/snippet (US $XX, $XX, ¥XX,XXX, XX,XXX円)
+      const usdM = combinedText.match(/(?:US\s*)?\$([0-9,]+(?:\.[0-9]{1,2})?)/i);
+      const jpyM =
+        combinedText.match(/(?:¥|JPY\s*)([0-9,]{3,9})/i) ||
+        combinedText.match(/([0-9,]{3,9})\s*円/);
+      if (usdM) {
+        const usd = Number(usdM[1].replace(/,/g, ""));
+        if (usd >= 3) return Math.round(usd * usdToIdr);
+      }
+      if (jpyM) {
+        const jpy = Number(jpyM[1].replace(/,/g, ""));
+        if (jpy >= 500) return Math.round(jpy * jpyToIdr);
+      }
+      return 0;
+    };
+
+    const seenLinks = new Set<string>();
+    for (const qStr of googleQueries) {
+      if (serpVerifiedListings.length >= 6 && apparelId) break;
+      try {
+        const params = new URLSearchParams({
+          engine: "google",
+          q: qStr,
+          num: "10",
+          api_key: process.env.SERPAPI_KEY,
+        });
+        const res = await fetch(
+          `https://serpapi.com/search.json?${params.toString()}`,
+          { signal: AbortSignal.timeout(6000) }
+        );
+        if (!res.ok) continue;
         const json = await res.json();
         const org = Array.isArray(json?.organic_results) ? json.organic_results : [];
         const now = Date.now();
 
         for (let i = 0; i < org.length; i++) {
           const r = org[i] as Record<string, unknown>;
-          const link = String(r.link || "");
+          const link = String(r.link || "").trim();
+          if (!link || !/^https?:\/\/(?:www\.)?snkrdunk\.com\//i.test(link)) continue;
+          if (seenLinks.has(link)) continue;
+          seenLinks.add(link);
+
           const titleRaw = String(r.title || "");
           const snippetRaw = String(r.snippet || "");
           const cleanT = titleRaw.replace(/\s*\|\s*SNKRDUNK.*$/i, "").trim();
@@ -1305,51 +1408,52 @@ async function fetchRealSnkrdunkData(
             cleanNum,
             setCode
           );
-          if (candScore < 50) continue; // Reject unrelated cards / boxes
+          if (candScore < 35) continue; // Reject unrelated cards / boxes
 
-          const idM = link.match(/snkrdunk\.com\/(?:en\/)?apparels\/(\d+)/i);
+          const idM = link.match(/snkrdunk\.com\/(?:en\/)?(?:apparels|products|trading-cards)\/(\d+)/i);
           if (idM && candScore > bestScore) {
             bestScore = candScore;
             apparelId = idM[1];
             if (cleanT) apparelTitle = cleanT;
           }
 
-          // Strict grade-verified snippet extraction (ONLY as Active Listing fallback, never faked as Sold!)
           const combinedText = `${cleanT} ${snippetRaw}`;
+          // Strict grade check:
+          // - RAW: reject snippets that mention graded slabs (PSA/BGS/CGC/ARS)
+          // - Graded: require exact grade match (e.g. PSA 10)
           if (!matchesExactGrade(combinedText, grade)) continue;
 
-          const usdM = combinedText.match(/(?:US\s*)?\$([0-9,]+(?:\.[0-9]{1,2})?)/i);
-          const jpyM = combinedText.match(/(?:¥|JPY\s*)([0-9,]{3,9})/i);
-          let idrPrice = 0;
-          if (usdM) {
-            const usd = Number(usdM[1].replace(/,/g, ""));
-            if (usd >= 3) idrPrice = Math.round(usd * usdToIdr);
-          } else if (jpyM) {
-            const jpy = Number(jpyM[1].replace(/,/g, ""));
-            if (jpy >= 500) idrPrice = Math.round(jpy * jpyToIdr);
-          }
-
+          const idrPrice = extractSerpGooglePriceIdr(r, combinedText);
           if (idrPrice > 0) {
             const ts = now - serpVerifiedListings.length * 86400000;
-            serpVerifiedListings.push({
-              id: `snkr-serp-${i}-${idM?.[1] || i}`,
+            const looksSold = /\b(sold|traded|trading\s*history|last\s*sale)\b|取引履歴|売買履歴/i.test(
+              snippetRaw
+            );
+            const entry: HistoryItem = {
+              id: `snkr-serp-${serpVerifiedListings.length + serpVerifiedSold.length}-${idM?.[1] || i}`,
               source: "SNKRDUNK",
-              listingType: "LISTING",
-              title: `${cleanT} (${grade})`,
+              listingType: looksSold ? "SOLD" : "LISTING",
+              title: `${cleanT} (${parsedTarget.isRaw ? "RAW" : grade})`,
               price: idrPrice,
               grade,
+              condition: parsedTarget.isRaw ? "Ungraded" : grade,
               date: new Date(ts).toISOString().slice(0, 10),
-              time: "SNKRDUNK Listing",
+              time: looksSold ? "SNKRDUNK Sold" : "SNKRDUNK Ask",
               sortTs: ts,
-              url: link || defaultSearchUrl,
-              imageUrl: apparelThumb,
+              url: link,
+              imageUrl: String(r.thumbnail || apparelThumb || ""),
               isLive: true,
-            });
+            };
+            if (looksSold) {
+              serpVerifiedSold.push(entry);
+            } else {
+              serpVerifiedListings.push(entry);
+            }
           }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
   }
 
@@ -1358,7 +1462,7 @@ async function fetchRealSnkrdunkData(
     : defaultSearchUrl;
 
   if (!apparelId) {
-    return { sold: [], listings: serpVerifiedListings, productUrl };
+    return { sold: serpVerifiedSold, listings: serpVerifiedListings, productUrl };
   }
 
   let soldSales: HistoryItem[] = [];
@@ -1580,7 +1684,7 @@ async function fetchRealSnkrdunkData(
   }
 
   return {
-    sold: soldSales,
+    sold: soldSales.length > 0 ? soldSales : serpVerifiedSold,
     listings: activeListings.length > 0 ? activeListings : serpVerifiedListings,
     productUrl,
   };
@@ -1752,13 +1856,13 @@ function extractDirectItemUrl(
   if (trEbayId) return `https://www.ebay.com/itm/${trEbayId[1]}`;
 
   const titleHref = rowBody.match(
-    /<td[^>]*class=["'][^"']*title[^"']*["'][^>]*>[\s\S]*?href=["']([^"']+)["']/i
+    /<td[^>]*class=["'][^"']*title[^"']*["'][^>]*>[\s\S]*?href=["'](https?:\/\/(?:www\.)?ebay\.[^"']+)["']/i
   );
   if (titleHref) {
-    const rawHref = titleHref[1].replace(/&amp;/g, "&");
-    if (rawHref.startsWith("http")) return rawHref;
-    if (rawHref.startsWith("/")) return `https://www.pricecharting.com${rawHref}`;
+    return titleHref[1].replace(/&amp;/g, "&");
   }
+
+  // NEVER return a pricecharting.com URL for an eBay row — always link to eBay!
   return fallbackSearchUrl;
 }
 
@@ -1887,11 +1991,13 @@ function parsePriceChartingTable(
     if (checkCardNumberMatch(title, cardNumber) === "CONFLICT") continue;
 
     // Strict RAW vs Graded check on PriceCharting rows!
-    // - For RAW: strictly drop any graded slab that leaked into PriceCharting's ungraded tab
-    // - For Graded: drop any row explicitly belonging to a DIFFERENT grade (e.g. PSA 9 or CGC 10 inside PSA 10 tab)
-    if (parsedGrade.isRaw && isGradedText(title)) continue;
-    if (!parsedGrade.isRaw && isGradedText(title) && !matchesExactGrade(title, targetGrade)) {
-      continue;
+    // - For RAW: strictly drop ANY graded slab that leaked into PriceCharting's ungraded tab
+    // - For Graded (e.g. PSA 10): ALWAYS require exact grade match (e.g. "PSA 10" / "PSA10") in the title!
+    //   NEVER accept an unlabeled title (which could be a PSA 3 slab or ungraded card!) into PSA 10!
+    if (parsedGrade.isRaw) {
+      if (isGradedText(title)) continue;
+    } else {
+      if (!matchesExactGrade(title, targetGrade)) continue;
     }
 
     // PriceCharting already scoped this table to the matched product page;
@@ -2037,13 +2143,13 @@ async function fetchPriceChartingData(
       ],
     };
 
-    const candidateClasses = tabClassMap[grade] || ["completed-auctions-used"];
+    const candidateClasses = tabClassMap[grade] || [];
     let sales: HistoryItem[] = [];
     const fallbackTitle = `${cleanCardName(name, number)} ${
       cleanNum ? `#${cleanNum}` : ""
     }`.trim();
 
-    // Scan ALL occurrences of each candidate class (the first occurrence is often the tab <li> header, not the <table>!)
+    // Scan ALL occurrences of each grade-specific class ONLY (NEVER fall back to another grade's table!)
     for (const cls of candidateClasses) {
       let searchPos = 0;
       while (searchPos < productHtml.length) {
@@ -2056,7 +2162,6 @@ async function fetchPriceChartingData(
         const tableEnd = slice.search(/<\/table>/i);
         if (tableEnd === -1) continue;
 
-        // If <table appears soon after the class marker (container div) or we are already inside a <table class="...">
         const tableChunk =
           tableStart !== -1 && tableStart < tableEnd && tableStart < 1500
             ? slice.slice(tableStart, tableEnd + 8)
@@ -2078,31 +2183,6 @@ async function fetchPriceChartingData(
         }
       }
       if (sales.length > 0) break;
-    }
-
-    // Fallback: if PriceCharting renamed the tab class, scan any completed-auctions section in the page
-    if (sales.length === 0) {
-      const caIdx = productHtml.indexOf("completed-auctions");
-      if (caIdx !== -1) {
-        const caSlice = productHtml.slice(caIdx, caIdx + 180000);
-        const tables = [...caSlice.matchAll(/<table[^>]*>([\s\S]*?)<\/table>/gi)];
-        for (const tMatch of tables) {
-          const parsed = parsePriceChartingTable(
-            tMatch[0],
-            grade,
-            fallbackTitle,
-            fallbackSearchUrl,
-            coreTokens,
-            name,
-            cleanNum,
-            usdToIdr
-          );
-          if (parsed.length > 0) {
-            sales = parsed;
-            break;
-          }
-        }
-      }
     }
 
     return { sales, gradePrices };
@@ -2153,8 +2233,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v14 so refreshed Sold + Listing data is fetched cleanly
-  const cacheKey = `v14|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v15 so strict LH_ItemCondition + fixed SNKRDUNK + no-PriceCharting-links take effect immediately
+  const cacheKey = `v15|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
@@ -2185,12 +2265,17 @@ export async function GET(req: NextRequest) {
   const englishBaseName = cleanCardName(name || "Pokemon Card", number);
   const query = buildEbayQuery(name || "Pokemon Card", number, grade, lang);
 
+  const parsedGradeForUrl = parseTargetGrade(grade);
+  const urlCondParam = parsedGradeForUrl.isRaw
+    ? "&_sacat=183454&LH_ItemCondition=4000"
+    : "&_sacat=183454&LH_ItemCondition=2750";
+
   const ebaySearchUrl = `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(
     query
-  )}&LH_Sold=1&LH_Complete=1&_sop=13`;
+  )}${urlCondParam}&LH_Sold=1&LH_Complete=1&_sop=13`;
   const ebayListingsUrl = `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(
     query
-  )}&_sop=15`;
+  )}${urlCondParam}&_sop=15`;
 
   const seed = hashSeed(cacheKey);
 
