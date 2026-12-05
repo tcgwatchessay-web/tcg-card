@@ -2090,66 +2090,74 @@ async function enrichAndVerifyEbayItems(
             const json = await res.json().catch(() => null);
             const pr = json?.product_results as Record<string, unknown> | undefined;
             if (pr) {
-              // Verify true eBay Condition on RAW items (catches "Graded - AGS 8", "PSA 3", etc.)
-              if (isRaw) {
-                const condStr = String(pr.condition || "");
-                const specsStr = JSON.stringify(pr.item_specifications || "");
-                if (
-                  /\bgraded\b/i.test(condStr) ||
-                  isGradedText(condStr) ||
-                  /"Graded"\s*:\s*"Yes"/i.test(specsStr) ||
-                  /"Professional Grader"/i.test(specsStr)
-                ) {
-                  return { item, keep: false };
-                }
-              }
+              // CRITICAL: eBay often redirects ended/sold /itm/{id} requests to a single "Similar Active Listing"!
+              // Verify that SerpApi actually returned the SAME itemId before trusting its photo or condition!
+              const returnedId = String(
+                pr.product_id || extractEbayItemId(String(pr.product_link || "")) || ""
+              ).trim();
+              const isSameItem = !returnedId || returnedId === itemId;
 
-              // Extract real unique listing photo from SerpApi ebay_product
-              // Note: pr.media[0].image is an ARRAY of { link, size } objects (e.g. s-l140, s-l500, s-l1600)!
-              if (!photoUrl) {
-                let foundImg = "";
-                const media = Array.isArray(pr.media)
-                  ? (pr.media as Record<string, unknown>[])
-                  : [];
-                for (const mItem of media) {
-                  const imgField = mItem?.image;
-                  if (Array.isArray(imgField) && imgField.length > 0) {
-                    const lastObj = imgField[imgField.length - 1] as Record<string, unknown>;
-                    const firstObj = imgField[0] as Record<string, unknown>;
-                    const linkVal = String(lastObj?.link || firstObj?.link || "");
-                    if (linkVal) {
-                      foundImg = linkVal;
-                      break;
-                    }
-                  } else if (imgField && typeof imgField === "object") {
-                    const linkVal = String((imgField as Record<string, unknown>).link || "");
-                    if (linkVal) {
-                      foundImg = linkVal;
-                      break;
-                    }
-                  }
-                  const thumbField = mItem?.thumbnail;
-                  if (thumbField && typeof thumbField === "object") {
-                    const linkVal = String((thumbField as Record<string, unknown>).link || "");
-                    if (linkVal) {
-                      foundImg = linkVal;
-                      break;
-                    }
+              if (isSameItem) {
+                // Verify true eBay Condition on RAW items (catches "Graded - AGS 8", "PSA 3", etc.)
+                if (isRaw) {
+                  const condStr = String(pr.condition || "");
+                  const specsStr = JSON.stringify(pr.item_specifications || "");
+                  if (
+                    /\bgraded\b/i.test(condStr) ||
+                    isGradedText(condStr) ||
+                    /"Graded"\s*:\s*"Yes"/i.test(specsStr) ||
+                    /"Professional Grader"/i.test(specsStr)
+                  ) {
+                    return { item, keep: false };
                   }
                 }
-                if (!foundImg && typeof pr.thumbnail === "string" && pr.thumbnail) {
-                  foundImg = pr.thumbnail;
-                }
-                // Last-resort regex scan on product_results JSON for any genuine i.ebayimg.com/images/g/ URL
-                if (!foundImg) {
-                  const rawPrStr = JSON.stringify(pr);
-                  const imgRx = rawPrStr.match(
-                    /https:\/\/i\.ebayimg\.com\/(?:thumbs\/)?images\/g\/[A-Za-z0-9~_-]+\/s-l\d+\.(?:jpg|jpeg|png|webp)/i
-                  );
-                  if (imgRx?.[0]) foundImg = imgRx[0];
-                }
-                if (foundImg) {
-                  photoUrl = upgradeThumbUrl(foundImg);
+
+                // Extract real unique listing photo from SerpApi ebay_product
+                // Note: pr.media[0].image is an ARRAY of { link, size } objects (e.g. s-l140, s-l500, s-l1600)!
+                if (!photoUrl) {
+                  let foundImg = "";
+                  const media = Array.isArray(pr.media)
+                    ? (pr.media as Record<string, unknown>[])
+                    : [];
+                  for (const mItem of media) {
+                    const imgField = mItem?.image;
+                    if (Array.isArray(imgField) && imgField.length > 0) {
+                      const lastObj = imgField[imgField.length - 1] as Record<string, unknown>;
+                      const firstObj = imgField[0] as Record<string, unknown>;
+                      const linkVal = String(lastObj?.link || firstObj?.link || "");
+                      if (linkVal) {
+                        foundImg = linkVal;
+                        break;
+                      }
+                    } else if (imgField && typeof imgField === "object") {
+                      const linkVal = String((imgField as Record<string, unknown>).link || "");
+                      if (linkVal) {
+                        foundImg = linkVal;
+                        break;
+                      }
+                    }
+                    const thumbField = mItem?.thumbnail;
+                    if (thumbField && typeof thumbField === "object") {
+                      const linkVal = String((thumbField as Record<string, unknown>).link || "");
+                      if (linkVal) {
+                        foundImg = linkVal;
+                        break;
+                      }
+                    }
+                  }
+                  if (!foundImg && typeof pr.thumbnail === "string" && pr.thumbnail) {
+                    foundImg = pr.thumbnail;
+                  }
+                  if (!foundImg) {
+                    const rawPrStr = JSON.stringify(pr);
+                    const imgRx = rawPrStr.match(
+                      /https:\/\/i\.ebayimg\.com\/(?:thumbs\/)?images\/g\/[A-Za-z0-9~_-]+\/s-l\d+\.(?:jpg|jpeg|png|webp)/i
+                    );
+                    if (imgRx?.[0]) foundImg = imgRx[0];
+                  }
+                  if (foundImg) {
+                    photoUrl = upgradeThumbUrl(foundImg);
+                  }
                 }
               }
             }
@@ -2209,7 +2217,28 @@ async function enrichAndVerifyEbayItems(
     })
   );
 
-  return [...checks.filter((c) => c.keep).map((c) => c.item), ...rest];
+  const kept = checks.filter((c) => c.keep).map((c) => c.item);
+
+  // Cross-item anti-redirect guard: if eBay redirected multiple DIFFERENT sold itemIds to the exact same photo URL,
+  // strip that redirected duplicate imageUrl so we NEVER show a fake/wrong photo on multiple rows!
+  if (fetchPhotos) {
+    const imgCounts = new Map<string, Set<string>>();
+    for (const it of kept) {
+      if (!it.imageUrl) continue;
+      const idKey = extractEbayItemId(it.url) || it.id;
+      const set = imgCounts.get(it.imageUrl) || new Set<string>();
+      set.add(idKey);
+      imgCounts.set(it.imageUrl, set);
+    }
+    for (let i = 0; i < kept.length; i++) {
+      const img = kept[i].imageUrl;
+      if (img && (imgCounts.get(img)?.size || 0) >= 2) {
+        kept[i] = { ...kept[i], imageUrl: "" };
+      }
+    }
+  }
+
+  return [...kept, ...rest];
 }
 
 // Extract real historical price chart points from PriceCharting's embedded VGPC.chart_data
@@ -2572,8 +2601,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v22 so fixed SerpApi ebay_product media[] array extraction populates Sold photos
-  const cacheKey = `v22|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v23 so eBay redirect-duplicate Sold photos are stripped immediately
+  const cacheKey = `v23|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
