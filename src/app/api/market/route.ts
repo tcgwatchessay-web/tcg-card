@@ -1851,7 +1851,12 @@ function selectBestPriceChartingUrl(
   let bestScore = -999;
 
   for (const m of matches) {
-    const raw = m[1];
+    // CRITICAL: PriceCharting HTML encodes "&" in URLs as "&amp;" (e.g. "pikachu-&amp;-zekrom-gx-33", "scarlet-&amp;-violet")!
+    // Decoding "&amp;" -> "&" prevents 404s on ALL Tag Team cards & "&" sets!
+    const raw = m[1]
+      .replace(/&amp;/gi, "&")
+      .replace(/&#39;/g, "'")
+      .trim();
     const fullUrl = raw.startsWith("http")
       ? raw
       : `https://www.pricecharting.com${raw}`;
@@ -2226,16 +2231,11 @@ async function fetchPriceChartingData(
       .filter((t) => t.length >= 3 && !["holo", "card", "pokemon", "the", "and"].includes(t));
     const effectiveCoreTokens = baseNameTokens.length > 0 ? baseNameTokens : coreTokens;
 
-    // 4-step query waterfall for PriceCharting (strict AND search):
-    // 1. Clean name + unpadded number + full clean set
-    // 2. Clean name + unpadded number + language (keeps variant words like "Water Web")
-    // 3. Simple name (no parentheticals) + unpadded number + short set
-    // 4. Simple name + unpadded number + language (e.g. "Pikachu 28", then selectBestPriceChartingUrl picks exact variant/set!)
+    // 3-step fast query waterfall for PriceCharting (strict AND search)
     const queryCandidates = Array.from(
       new Set(
         [
           [pcBaseName, shortNum || cleanNum, langWord, cleanSet].filter(Boolean).join(" ").trim(),
-          [pcBaseName, shortNum || cleanNum, langWord].filter(Boolean).join(" ").trim(),
           shortSet && pcSimpleName
             ? [pcSimpleName, shortNum || cleanNum, langWord, shortSet].filter(Boolean).join(" ").trim()
             : "",
@@ -2259,7 +2259,7 @@ async function fetchPriceChartingData(
       )}&type=prices`;
       const sRes = await fetch(searchUrl, {
         headers,
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(4000),
       }).catch(() => null);
       if (!sRes || !sRes.ok) continue;
       const sHtml = await sRes.text();
@@ -2281,11 +2281,65 @@ async function fetchPriceChartingData(
 
       const pRes = await fetch(prodUrl, {
         headers,
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(4500),
       }).catch(() => null);
       if (pRes && pRes.ok) {
         productHtml = await pRes.text();
         break;
+      }
+    }
+
+    // Last-resort fallback: if PriceCharting /search-products didn't find the exact page,
+    // use 1 SerpApi Google lookup on site:pricecharting.com/game/ to locate the exact product URL!
+    if (!productHtml && process.env.SERPAPI_KEY) {
+      try {
+        const gQuery = [
+          "site:pricecharting.com/game/",
+          pcSimpleName || pcBaseName,
+          shortNum || cleanNum,
+          langWord,
+          shortSet,
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const gParams = new URLSearchParams({
+          engine: "google",
+          q: gQuery,
+          num: "6",
+          api_key: process.env.SERPAPI_KEY,
+        });
+        const gRes = await fetch(
+          `https://serpapi.com/search.json?${gParams.toString()}`,
+          { signal: AbortSignal.timeout(4500) }
+        );
+        if (gRes.ok) {
+          const gJson = await gRes.json();
+          const org = Array.isArray(gJson?.organic_results)
+            ? (gJson.organic_results as Record<string, unknown>[])
+            : [];
+          const syntheticHtml = org
+            .map((r) => `href="${String(r.link || "")}"`)
+            .join(" ");
+          const prodUrl = selectBestPriceChartingUrl(
+            syntheticHtml,
+            lang,
+            effectiveCoreTokens,
+            cleanNum,
+            setName,
+            variantTokens
+          );
+          if (prodUrl) {
+            const pRes = await fetch(prodUrl, {
+              headers,
+              signal: AbortSignal.timeout(4500),
+            }).catch(() => null);
+            if (pRes && pRes.ok) {
+              productHtml = await pRes.text();
+            }
+          }
+        }
+      } catch {
+        // ignore
       }
     }
 
@@ -2504,8 +2558,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v27 so unpadded numbers ("028"->"28") & parenthetical variant cards refresh immediately
-  const cacheKey = `v27|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v28 so decoded "&amp;" PriceCharting URLs & Google fallback refresh all Tag Team / "&" cards!
+  const cacheKey = `v28|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
