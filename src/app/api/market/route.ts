@@ -1826,7 +1826,7 @@ function selectBestPriceChartingUrl(
   setName: string
 ): string | null {
   const matches = [
-    ...html.matchAll(/href="(https:\/\/www\.pricecharting\.com\/game\/[^"]+|\/game\/[^"]+)"/gi),
+    ...html.matchAll(/href=["'](https:\/\/www\.pricecharting\.com\/game\/[^"']+|\/game\/[^"']+)["']/gi),
   ];
   if (matches.length === 0) return null;
 
@@ -2172,9 +2172,14 @@ async function fetchPriceChartingData(
     const cleanNum = cleanNumber(number);
     const shortNum = cleanNum.split("/")[0];
     const baseName = cleanCardName(name, number);
+    // Strip special characters like "&", "'", "." (crucial for Tag Team cards like "Pikachu & Zekrom GX", "Monkey.D.Luffy", "N's Zoroark")
+    const pcBaseName = baseName
+      .replace(/[&'".,!?/\\:()]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
     const cleanSet = setName
       .replace(/\((?:ocg\s*)?jp\)/gi, "")
-      .replace(/^[A-Za-z]{1,4}\d{1,2}[a-zA-Z]?\s*:\s*/i, "")
+      .replace(/^[A-Za-z0-9]{1,5}\s*:\s*/i, "")
       .replace(/^SM\s*-\s*/i, "")
       .replace(/[:&/()]/g, " ")
       .replace(/\s+/g, " ")
@@ -2183,18 +2188,24 @@ async function fetchPriceChartingData(
     const setWords = cleanSet.split(/\s+/).filter((w) => w && !/^\d+$/.test(w));
     const shortSet = setWords.slice(0, 3).join(" ");
     const langWord = lang === "JP" ? "Japanese" : "";
+    const coreQueryName = coreTokens.slice(0, 3).join(" ");
 
-    // 3-step query waterfall: PriceCharting search uses strict AND across every word,
-    // so long set names like "EX Trainer Kit 1: Latias & Latios" return 0 on Query 1,
-    // then match immediately on Query 2 ("Pikachu 6 EX Trainer Kit") or Query 3 ("Pikachu 6")!
+    // 4-step query waterfall for PriceCharting (which uses strict AND across every word):
+    // 1. Clean name + number + full clean set
+    // 2. Clean name + number + first 3 set words
+    // 3. Clean name + number + language
+    // 4. Core tokens + number + language (e.g. "pikachu zekrom 33")
     const queryCandidates = Array.from(
       new Set(
         [
-          [baseName, shortNum || cleanNum, langWord, cleanSet].filter(Boolean).join(" ").trim(),
+          [pcBaseName, shortNum || cleanNum, langWord, cleanSet].filter(Boolean).join(" ").trim(),
           shortSet && shortSet !== cleanSet
-            ? [baseName, shortNum || cleanNum, langWord, shortSet].filter(Boolean).join(" ").trim()
+            ? [pcBaseName, shortNum || cleanNum, langWord, shortSet].filter(Boolean).join(" ").trim()
             : "",
-          [baseName, shortNum || cleanNum, langWord].filter(Boolean).join(" ").trim(),
+          [pcBaseName, shortNum || cleanNum, langWord].filter(Boolean).join(" ").trim(),
+          coreQueryName && coreQueryName.toLowerCase() !== pcBaseName.toLowerCase()
+            ? [coreQueryName, shortNum || cleanNum, langWord].filter(Boolean).join(" ").trim()
+            : "",
         ].filter(Boolean)
       )
     );
@@ -2456,8 +2467,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v25 so 3-step PriceCharting fallback refreshes cards that previously returned 0 Sold
-  const cacheKey = `v25|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v26 so Tag Team ("&") & "ME:" prefix cards refresh from PriceCharting immediately
+  const cacheKey = `v26|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
