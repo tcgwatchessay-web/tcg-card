@@ -216,33 +216,13 @@ function upgradeImageUrl(rawUrl: string): string {
   return url;
 }
 
-async function resolveJapanesePokemonName(rawQuery: string): Promise<string | null> {
-  const cleanedTokens = normalizeText(rawQuery)
-    .split(/\s+/)
-    .map((t) => t.replace(/[^a-z0-9-]/g, ""))
-    .filter((t) => t && !/^[0-9]+(\/[0-9]+)?$/.test(t));
-
-  if (cleanedTokens.length === 0) return null;
-
-  // 1. Check multi-word match first (e.g., "roaring moon", "iron valiant")
-  const joinedFull = cleanedTokens.join(" ");
-  if (EN_TO_JP_POKEMON[joinedFull]) {
-    return EN_TO_JP_POKEMON[joinedFull];
-  }
-
-  // 2. Strip modifier words ("mega", "ex", "vmax", "vstar", etc.) to find core species/trainer name
-  const coreTokens = cleanedTokens.filter((t) => !MODIFIER_WORDS.has(t));
-  const candidate = coreTokens[0] || cleanedTokens[0];
-
-  if (EN_TO_JP_POKEMON[candidate]) {
-    return EN_TO_JP_POKEMON[candidate];
-  }
-
-  // 3. Dynamic fallback via PokéAPI for any other Pokémon species
-  if (candidate.length >= 3) {
+async function translateSingleTokenToJp(token: string): Promise<string | null> {
+  if (!token) return null;
+  if (EN_TO_JP_POKEMON[token]) return EN_TO_JP_POKEMON[token];
+  if (token.length >= 3) {
     try {
       const res = await fetch(
-        `https://pokeapi.co/api/v2/pokemon-species/${encodeURIComponent(candidate)}`,
+        `https://pokeapi.co/api/v2/pokemon-species/${encodeURIComponent(token)}`,
         { signal: AbortSignal.timeout(2500) }
       );
       if (res.ok) {
@@ -260,6 +240,30 @@ async function resolveJapanesePokemonName(rawQuery: string): Promise<string | nu
     }
   }
   return null;
+}
+
+async function resolveJapanesePokemonTokens(rawQuery: string): Promise<string[]> {
+  const cleanedTokens = normalizeText(rawQuery)
+    .split(/\s+/)
+    .map((t) => t.replace(/[^a-z0-9-]/g, ""))
+    .filter((t) => t && !/^[0-9]+(\/[0-9]+)?$/.test(t));
+
+  if (cleanedTokens.length === 0) return [];
+
+  // 1. Check multi-word match first (e.g., "roaring moon", "iron valiant")
+  const joinedFull = cleanedTokens.join(" ");
+  if (EN_TO_JP_POKEMON[joinedFull]) {
+    return [EN_TO_JP_POKEMON[joinedFull]];
+  }
+
+  // 2. Translate ALL core species/trainer tokens (e.g., "pikachu zekrom" -> ["ピカチュウ", "ゼクロム"])
+  const coreTokens = cleanedTokens
+    .filter((t) => !MODIFIER_WORDS.has(t))
+    .slice(0, 3);
+  const targets = coreTokens.length > 0 ? coreTokens : [cleanedTokens[0]];
+
+  const translated = await Promise.all(targets.map(translateSingleTokenToJp));
+  return translated.filter((v): v is string => Boolean(v));
 }
 
 function makeCard(params: {
@@ -321,7 +325,7 @@ async function searchSupabase(
   q: string,
   game: string,
   lang: string,
-  jpTranslatedName: string | null
+  jpTranslatedTokens: string[]
 ): Promise<CatalogCard[]> {
   const supabase = getSupabase();
   if (!supabase) return [];
@@ -332,27 +336,35 @@ async function searchSupabase(
       .filter((t) => t.length > 0);
     if (tokens.length === 0) return [];
 
-    // Choose the most informative token for the initial SQL ILIKE filter (prefer non-modifier / longest token)
+    const safeTokens = tokens
+      .map((t) => t.replace(/[%_,()]/g, ""))
+      .filter((t) => t.length > 0);
+    if (safeTokens.length === 0) return [];
+
+    const nameTokens = safeTokens.filter((t) => !/^[0-9]+(\/[0-9]+)?$/.test(t));
+    const numTokens = safeTokens.filter((t) => /^[0-9]+(\/[0-9]+)?$/.test(t));
+
+    // Pick the rarest/longest non-modifier token as primary for single-token OR query
     const primaryToken =
-      tokens.find((t) => !MODIFIER_WORDS.has(t) && t.length >= 2) || tokens[0];
-    const primary = primaryToken.replace(/[%_,()]/g, "");
+      [...safeTokens]
+        .filter((t) => !MODIFIER_WORDS.has(t) && t.length >= 2)
+        .sort((a, b) => b.length - a.length)[0] || safeTokens[0];
 
-    const orClauses: string[] = [];
-    if (primary) {
-      orClauses.push(
-        `name.ilike.%${primary}%`,
-        `set_name.ilike.%${primary}%`,
-        `card_number.ilike.%${primary}%`
-      );
-    }
-    if (jpTranslatedName) {
-      orClauses.push(`name.ilike.%${jpTranslatedName}%`);
+    const orClauses: string[] = [
+      `name.ilike.%${primaryToken}%`,
+      `set_name.ilike.%${primaryToken}%`,
+      `card_number.ilike.%${primaryToken}%`,
+    ];
+    if (jpTranslatedTokens[0]) {
+      orClauses.push(`name.ilike.%${jpTranslatedTokens[0]}%`);
     }
 
-    const buildQuery = (categoryMode: "all" | "jp85" | "non_jp85", limitCount: number) => {
-      let query = supabase.from("catalog_cards").select("*").limit(limitCount);
+    const applyGameAndCategory = (
+      baseQ: ReturnType<ReturnType<typeof supabase.from>["select"]>,
+      categoryMode: "all" | "jp85" | "non_jp85"
+    ) => {
+      let query = baseQ;
       if (game && game !== "all") {
-        // Match DB values like "ONE_PIECE", "POKEMON", "YUGIOH" accurately
         const dbGamePattern =
           game === "onepiece"
             ? "%one%piece%"
@@ -366,28 +378,63 @@ async function searchSupabase(
       } else if (categoryMode === "non_jp85") {
         query = query.neq("tcgcsv_category_id", 85);
       }
-      if (orClauses.length > 0) {
-        query = query.or(orClauses.join(","));
-      }
       return query;
     };
 
-    const queries: ReturnType<typeof buildQuery>[] = [];
+    const buildOrQuery = (categoryMode: "all" | "jp85" | "non_jp85", limitCount: number) => {
+      let query = applyGameAndCategory(
+        supabase.from("catalog_cards").select("*").limit(limitCount),
+        categoryMode
+      );
+      query = query.or(orClauses.join(","));
+      // Prioritize cards that have real market prices so priced TCGCSV cards appear inside the limit!
+      query = query.order("market_price_idr", { ascending: false, nullsFirst: false });
+      return query;
+    };
+
+    // Dedicated multi-token AND query: e.g. "pikachu zekrom" chains name.ilike.%pikachu% AND name.ilike.%zekrom%
+    // so multi-word cards like "Pikachu & Zekrom GX" are NEVER drowned out by 200 random Pikachu cards!
+    const buildMultiTokenNameQuery = (
+      categoryMode: "all" | "jp85" | "non_jp85",
+      limitCount: number
+    ) => {
+      let query = applyGameAndCategory(
+        supabase.from("catalog_cards").select("*").limit(limitCount),
+        categoryMode
+      );
+      for (const nt of nameTokens.slice(0, 4)) {
+        query = query.ilike("name", `%${nt}%`);
+      }
+      for (const numT of numTokens.slice(0, 2)) {
+        query = query.ilike("card_number", `%${numT.split("/")[0]}%`);
+      }
+      query = query.order("market_price_idr", { ascending: false, nullsFirst: false });
+      return query;
+    };
+
+    const queries: ReturnType<typeof buildOrQuery>[] = [];
     const wantPokemon = !game || game === "all" || game === "pokemon";
+    const isMultiToken = nameTokens.length >= 2 || (nameTokens.length >= 1 && numTokens.length >= 1);
 
     if (lang === "jp") {
       if (wantPokemon) {
-        queries.push(buildQuery("jp85", 200));
+        if (isMultiToken) queries.push(buildMultiTokenNameQuery("jp85", 160));
+        queries.push(buildOrQuery("jp85", 200));
       }
-      // Also query general rows in case there are JP cards outside category 85 (e.g. One Piece/YGO JP or custom rows)
-      queries.push(buildQuery("all", 120));
+      if (isMultiToken) queries.push(buildMultiTokenNameQuery("all", 100));
+      queries.push(buildOrQuery("all", 120));
     } else if (lang === "en") {
-      queries.push(buildQuery(wantPokemon ? "non_jp85" : "all", 200));
+      const mode = wantPokemon ? "non_jp85" : "all";
+      if (isMultiToken) queries.push(buildMultiTokenNameQuery(mode, 160));
+      queries.push(buildOrQuery(mode, 200));
     } else {
-      // lang === "all": run both non-JP and JP(85) so JP cards are never drowned out by 200 EN rows
-      queries.push(buildQuery("non_jp85", 160));
+      if (isMultiToken) {
+        queries.push(buildMultiTokenNameQuery("non_jp85", 120));
+        if (wantPokemon) queries.push(buildMultiTokenNameQuery("jp85", 120));
+      }
+      queries.push(buildOrQuery("non_jp85", 160));
       if (wantPokemon) {
-        queries.push(buildQuery("jp85", 160));
+        queries.push(buildOrQuery("jp85", 160));
       }
     }
 
@@ -470,7 +517,12 @@ async function searchSupabase(
     return mapped.filter((c) => {
       if (game && game !== "all" && c.game !== game) return false;
       if (lang && lang !== "all" && c.language !== lang.toUpperCase()) return false;
-      if (jpTranslatedName && c.name.includes(jpTranslatedName)) return true;
+      if (
+        jpTranslatedTokens.length > 0 &&
+        jpTranslatedTokens.every((jt) => c.name.includes(jt))
+      ) {
+        return true;
+      }
       return matchesAllTokens(c, tokens);
     });
   } catch {
@@ -481,7 +533,7 @@ async function searchSupabase(
 async function searchTCGdex(
   q: string,
   langCode: "en" | "ja",
-  jpTranslatedName: string | null
+  jpTranslatedTokens: string[]
 ): Promise<CatalogCard[]> {
   try {
     const trimmed = q.trim();
@@ -505,10 +557,19 @@ async function searchTCGdex(
       const numPart = tokens.find((t) => /^[0-9]+(\/[0-9]+)?$/.test(t));
 
       if (langCode === "ja") {
-        const jaName = looksLikeJapanese(namePart) ? namePart : jpTranslatedName;
-        if (jaName) {
+        // For multi-token queries (e.g. "pikachu zekrom" -> ["ピカチュウ", "ゼクロム"]),
+        // query with the rarer 2nd token too, and strictly require ALL JP tokens to match!
+        if (looksLikeJapanese(namePart)) {
           endpoints.push(
-            `https://api.tcgdex.net/v2/ja/cards?name=${encodeURIComponent(jaName)}`
+            `https://api.tcgdex.net/v2/ja/cards?name=${encodeURIComponent(namePart)}`
+          );
+        } else if (jpTranslatedTokens.length > 0) {
+          const queryTok =
+            jpTranslatedTokens.length >= 2
+              ? jpTranslatedTokens[jpTranslatedTokens.length - 1]
+              : jpTranslatedTokens[0];
+          endpoints.push(
+            `https://api.tcgdex.net/v2/ja/cards?name=${encodeURIComponent(queryTok)}`
           );
         }
       } else if (namePart) {
@@ -537,7 +598,7 @@ async function searchTCGdex(
     );
 
     const seen = new Set<string>();
-    const results: CatalogCard[] = [];
+    let results: CatalogCard[] = [];
 
     for (const res of responses) {
       if (res.status !== "fulfilled" || !Array.isArray(res.value)) continue;
@@ -565,6 +626,13 @@ async function searchTCGdex(
           })
         );
       }
+    }
+
+    // For multi-token JP queries (e.g. "pikachu zekrom"), strictly require ALL translated JP tokens!
+    if (langCode === "ja" && jpTranslatedTokens.length >= 2) {
+      results = results.filter((c) =>
+        jpTranslatedTokens.every((jt) => c.name.includes(jt))
+      );
     }
 
     // If user typed modifier like "ex", "vmax", "vstar", prioritize matching suffix
@@ -830,22 +898,22 @@ export async function GET(req: NextRequest) {
   const wantEN = lang === "all" || lang === "en";
   const wantJP = lang === "all" || lang === "jp" || looksLikeJapanese(q);
 
-  const jpTranslatedName =
+  const jpTranslatedTokens =
     wantPokemon && wantJP && !looksLikeJapanese(q)
-      ? await resolveJapanesePokemonName(q)
-      : null;
+      ? await resolveJapanesePokemonTokens(q)
+      : [];
 
   const tasks: Promise<CatalogCard[]>[] = [
-    searchSupabase(q, game, lang, jpTranslatedName),
+    searchSupabase(q, game, lang, jpTranslatedTokens),
   ];
 
   if (wantPokemon) {
     if (wantEN) {
       tasks.push(searchPokemonTCGEn(q));
-      tasks.push(searchTCGdex(q, "en", null));
+      tasks.push(searchTCGdex(q, "en", []));
     }
     if (wantJP) {
-      tasks.push(searchTCGdex(q, "ja", jpTranslatedName));
+      tasks.push(searchTCGdex(q, "ja", jpTranslatedTokens));
     }
   }
   if (wantOnePiece) {
@@ -907,15 +975,34 @@ export async function GET(req: NextRequest) {
       wordStartRx.test(c.name) ||
       wordStartRx.test(c.card_number) ||
       wordStartRx.test(c.set_name) ||
-      (jpTranslatedName ? c.name.includes(jpTranslatedName) : false)
+      (jpTranslatedTokens.length > 0
+        ? jpTranslatedTokens.every((jt) => c.name.includes(jt))
+        : false)
     );
   };
 
   // If we have genuine word-boundary matches (e.g. "Monkey.D.Luffy"), exclude mid-word accidents (e.g. "Fluffy Berry")
   const wordMatches = combined.filter(isWordMatch);
-  const finalList = wordMatches.length > 0 ? wordMatches : combined;
+  const candidateList = wordMatches.length > 0 ? wordMatches : combined;
+
+  // If Supabase/TCGCSV already returned priced JP cards (RAW Rp... | PSA 10 Rp...),
+  // hide priceless TCGdex-ja cards with no price ("Cek Median eBay") so JP search looks just as clean as English!
+  const pricedSupabaseJpCount = candidateList.filter(
+    (c) => c.language === "JP" && c.rawPrice > 0
+  ).length;
+  const finalList =
+    pricedSupabaseJpCount >= 3
+      ? candidateList.filter(
+          (c) => !(c.source === "tcgdex-ja" && (!c.rawPrice || c.rawPrice <= 0))
+        )
+      : candidateList;
 
   finalList.sort((a, b) => {
+    // Always prioritize cards with real catalog prices (RAW Rp... | PSA 10 Rp...) first!
+    const aHasPrice = a.rawPrice > 0 ? 1 : 0;
+    const bHasPrice = b.rawPrice > 0 ? 1 : 0;
+    if (aHasPrice !== bHasPrice) return bHasPrice - aHasPrice;
+
     const aWord = isWordMatch(a) ? 1 : 0;
     const bWord = isWordMatch(b) ? 1 : 0;
     if (aWord !== bWord) return bWord - aWord;
@@ -931,10 +1018,6 @@ export async function GET(req: NextRequest) {
         ? 1
         : 0;
     if (aExact !== bExact) return bExact - aExact;
-
-    const aHasPrice = a.rawPrice > 0 ? 1 : 0;
-    const bHasPrice = b.rawPrice > 0 ? 1 : 0;
-    if (aHasPrice !== bHasPrice) return bHasPrice - aHasPrice;
 
     const aHasImg = a.image_url ? 1 : 0;
     const bHasImg = b.image_url ? 1 : 0;

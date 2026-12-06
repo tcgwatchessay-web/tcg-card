@@ -1823,7 +1823,8 @@ function selectBestPriceChartingUrl(
   lang: string,
   coreTokens: string[],
   cardNumber: string,
-  setName: string
+  setName: string,
+  variantTokens: string[] = []
 ): string | null {
   const matches = [
     ...html.matchAll(/href=["'](https:\/\/www\.pricecharting\.com\/game\/[^"']+|\/game\/[^"']+)["']/gi),
@@ -1887,6 +1888,11 @@ function selectBestPriceChartingUrl(
     // Set name keyword match (higher weight so broad fallback queries still pick the exact right set!)
     for (const st of setTokens) {
       if (slug.includes(st)) score += 35;
+    }
+
+    // Variant keyword match (e.g. "water", "web", "cosmos", "staff", "prerelease")
+    for (const vt of variantTokens) {
+      if (slug.includes(vt)) score += 45;
     }
 
     if (score > bestScore) {
@@ -2170,13 +2176,37 @@ async function fetchPriceChartingData(
   };
   try {
     const cleanNum = cleanNumber(number);
-    const shortNum = cleanNum.split("/")[0];
+    const rawShortNum = cleanNum.split("/")[0] || "";
+    // Unpad leading zeros ("028/073" -> "28") because PriceCharting indexes card numbers unpadded!
+    const shortNum = rawShortNum.replace(/^0+/, "") || rawShortNum;
     const baseName = cleanCardName(name, number);
-    // Strip special characters like "&", "'", "." (crucial for Tag Team cards like "Pikachu & Zekrom GX", "Monkey.D.Luffy", "N's Zoroark")
+
+    // Extract variant keywords inside parentheses e.g. "(Water Web Holo)" -> ["water", "web"]
+    const parenMatches = [...(name || "").matchAll(/\(([^)]+)\)/g)];
+    const variantTokens = parenMatches
+      .flatMap((m) =>
+        m[1]
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, " ")
+          .split(/\s+/)
+      )
+      .filter((t) => t.length >= 3 && !["holo", "card", "the", "and", "promo", "secret", "full", "art"].includes(t));
+
+    // Strip embedded fraction numbers like "28/73", "028/073", "103/128" AND special characters (&, ', .)
     const pcBaseName = baseName
+      .replace(/\b0*\d+\s*\/\s*0*\d+\b/g, " ")
       .replace(/[&'".,!?/\\:()]+/g, " ")
       .replace(/\s+/g, " ")
       .trim();
+
+    // Simple card name with ALL parentheticals & fraction numbers stripped (e.g. "Pikachu - 28/73 (Water Web Holo)" -> "Pikachu")
+    const pcSimpleName = baseName
+      .replace(/\([^)]*\)/g, " ")
+      .replace(/\b0*\d+\s*\/\s*0*\d+\b/g, " ")
+      .replace(/[&'".,!?/\\:()\-]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
     const cleanSet = setName
       .replace(/\((?:ocg\s*)?jp\)/gi, "")
       .replace(/^[A-Za-z0-9]{1,5}\s*:\s*/i, "")
@@ -2188,23 +2218,29 @@ async function fetchPriceChartingData(
     const setWords = cleanSet.split(/\s+/).filter((w) => w && !/^\d+$/.test(w));
     const shortSet = setWords.slice(0, 3).join(" ");
     const langWord = lang === "JP" ? "Japanese" : "";
-    const coreQueryName = coreTokens.slice(0, 3).join(" ");
 
-    // 4-step query waterfall for PriceCharting (which uses strict AND across every word):
-    // 1. Clean name + number + full clean set
-    // 2. Clean name + number + first 3 set words
-    // 3. Clean name + number + language
-    // 4. Core tokens + number + language (e.g. "pikachu zekrom 33")
+    // Filter out variant words from coreTokens when scoring base name on PriceCharting
+    const baseNameTokens = pcSimpleName
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length >= 3 && !["holo", "card", "pokemon", "the", "and"].includes(t));
+    const effectiveCoreTokens = baseNameTokens.length > 0 ? baseNameTokens : coreTokens;
+
+    // 4-step query waterfall for PriceCharting (strict AND search):
+    // 1. Clean name + unpadded number + full clean set
+    // 2. Clean name + unpadded number + language (keeps variant words like "Water Web")
+    // 3. Simple name (no parentheticals) + unpadded number + short set
+    // 4. Simple name + unpadded number + language (e.g. "Pikachu 28", then selectBestPriceChartingUrl picks exact variant/set!)
     const queryCandidates = Array.from(
       new Set(
         [
           [pcBaseName, shortNum || cleanNum, langWord, cleanSet].filter(Boolean).join(" ").trim(),
-          shortSet && shortSet !== cleanSet
-            ? [pcBaseName, shortNum || cleanNum, langWord, shortSet].filter(Boolean).join(" ").trim()
-            : "",
           [pcBaseName, shortNum || cleanNum, langWord].filter(Boolean).join(" ").trim(),
-          coreQueryName && coreQueryName.toLowerCase() !== pcBaseName.toLowerCase()
-            ? [coreQueryName, shortNum || cleanNum, langWord].filter(Boolean).join(" ").trim()
+          shortSet && pcSimpleName
+            ? [pcSimpleName, shortNum || cleanNum, langWord, shortSet].filter(Boolean).join(" ").trim()
+            : "",
+          pcSimpleName
+            ? [pcSimpleName, shortNum || cleanNum, langWord].filter(Boolean).join(" ").trim()
             : "",
         ].filter(Boolean)
       )
@@ -2236,9 +2272,10 @@ async function fetchPriceChartingData(
       const prodUrl = selectBestPriceChartingUrl(
         sHtml,
         lang,
-        coreTokens,
+        effectiveCoreTokens,
         cleanNum,
-        setName
+        setName,
+        variantTokens
       );
       if (!prodUrl) continue;
 
@@ -2467,8 +2504,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v26 so Tag Team ("&") & "ME:" prefix cards refresh from PriceCharting immediately
-  const cacheKey = `v26|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v27 so unpadded numbers ("028"->"28") & parenthetical variant cards refresh immediately
+  const cacheKey = `v27|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
