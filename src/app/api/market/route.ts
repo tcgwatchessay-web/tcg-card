@@ -51,8 +51,22 @@ const GRADED_COMPANY_REGEX =
 const GRADED_DETAIL_REGEX =
   /\b(psa|bgs|cgc|sgc|ars|ace|tag|csg|gma|hga|ags|pca|pcg|ksa|mnt|pgs|bccg|bvg|graad|beckett)\s*\d|\b(graded|slab|slabbed|encapsulated|gem\s*mt|gem\s*mint|pristine\s*10|black\s*label|cert\s*#?\d+|pop\s*\d+|grade\s*\d+(?:\.\d+)?)\b|鑑定品|鑑定済|鑑定|評価\s*\d+/i;
 
-const JUNK_LOT_REGEX =
-  /\b(lot\s+of|card\s+lot|bundle|playset|proxy|orica|replica|custom\s+card|fan\s*art|metal\s+card|gold\s+metal|jumbo|oversized|empty\s+box|box\s+only|binder|booster\s*box|booster\s*pack|etb|elite\s*trainer|sealed\s*box|sealed\s*case|carton|repack|mystery\s*(?:pack|box|bag)|code\s*card|ptcgl|digital\s*card|acrylic\s*(?:case|frame|stand)|display\s*(?:case|frame|stand)|extended\s*art\s*(?:case|frame)|sleeve|playmat|deck\s*box|pick\s+your|choose\s+your)\b|ボックス|シュリンク|カートン|未開封BOX|オリパ|まとめ売り|スリーブ|デッキケース|パック販売/i;
+const ALWAYS_JUNK_REGEX =
+  /\b(lot\s+of|card\s+lot|bundle|playset|proxy|orica|replica|custom\s+card|fan\s*art|empty\s+box|box\s+only|binder|booster\s*box|booster\s*pack|etb|elite\s*trainer|sealed\s*box|sealed\s*case|carton|repack|mystery\s*(?:pack|box|bag)|code\s*card|ptcgl|digital\s*card|acrylic\s*(?:case|frame|stand)|display\s*(?:case|frame|stand)|extended\s*art\s*(?:case|frame)|sleeve|playmat|deck\s*box|pick\s+your|choose\s+your)\b|ボックス|シュリンク|カートン|未開封BOX|オリパ|まとめ売り|スリーブ|デッキケース|パック販売/i;
+
+function isJunkListing(title: string, targetName = "", targetSet = ""): boolean {
+  if (ALWAYS_JUNK_REGEX.test(title)) return true;
+  const targetCtx = `${targetName} ${targetSet}`;
+  // Only reject jumbo/oversized if the card itself is NOT a Jumbo/Oversized card!
+  if (!/\b(jumbo|oversized)\b/i.test(targetCtx) && /\b(jumbo|oversized)\b/i.test(title)) {
+    return true;
+  }
+  // Only reject metal card if the card itself is NOT an official Metal card (e.g. Celebrations Metal Charizard/Pikachu)!
+  if (!/\bmetal\b/i.test(targetCtx) && /\b(metal\s+card|gold\s+metal)\b/i.test(title)) {
+    return true;
+  }
+  return false;
+}
 
 const JP_TO_EN_POKEMON: [string, string][] = [
   ["リザードン", "Charizard"],
@@ -482,13 +496,14 @@ function matchesCardIdentityAndGrade(
   lang: string,
   coreTokens: string[],
   rawJpName: string,
-  cardNumber: string
+  cardNumber: string,
+  targetSet = ""
 ): boolean {
   const normTitle = normalizeWidth(title || "");
   const normCombined = normalizeWidth(`${title || ""} ${extraMeta || ""}`);
 
   if (!normTitle || normTitle.toLowerCase().includes("shop on ebay")) return false;
-  if (JUNK_LOT_REGEX.test(normTitle)) return false;
+  if (isJunkListing(normTitle, rawJpName, targetSet)) return false;
 
   // Reject conflicting card numbers immediately
   if (checkCardNumberMatch(normTitle, cardNumber) === "CONFLICT") {
@@ -740,6 +755,7 @@ async function fetchSerpApiEbayListings(
   coreTokens: string[],
   rawJpName: string,
   cardNumber: string,
+  setName: string,
   usdToIdr: number
 ): Promise<{
   listings: HistoryItem[];
@@ -860,7 +876,8 @@ async function fetchSerpApiEbayListings(
             lang,
             coreTokens,
             rawJpName,
-            cardNumber
+            cardNumber,
+            setName
           )
         ) {
           continue;
@@ -970,6 +987,7 @@ async function fetchDirectEbaySoldHtml(
   coreTokens: string[],
   rawJpName: string,
   cardNumber: string,
+  setName: string,
   usdToIdr: number
 ): Promise<HistoryItem[]> {
   try {
@@ -1029,7 +1047,8 @@ async function fetchDirectEbaySoldHtml(
           lang,
           coreTokens,
           rawJpName,
-          cardNumber
+          cardNumber,
+          setName
         )
       ) {
         continue;
@@ -1091,7 +1110,7 @@ function scoreSnkrdunkCandidate(
   setCode: string
 ): number {
   const norm = normalizeWidth(title || "");
-  if (!norm || JUNK_LOT_REGEX.test(norm)) return -1000;
+  if (!norm || isJunkListing(norm, englishBaseName, setCode)) return -1000;
 
   const numStatus = checkCardNumberMatch(norm, cardNumber);
   if (numStatus === "CONFLICT") return -1000;
@@ -1919,6 +1938,7 @@ function parsePriceChartingTable(
   coreTokens: string[],
   rawJpName: string,
   cardNumber: string,
+  setName: string,
   usdToIdr: number
 ): HistoryItem[] {
   const rowMatches = [...tableHtml.matchAll(/<tr([^>]*)>([\s\S]*?)<\/tr>/gi)];
@@ -1960,7 +1980,7 @@ function parsePriceChartingTable(
 
     const priceUsd = Number(priceM[1].replace(/,/g, ""));
     if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
-    if (JUNK_LOT_REGEX.test(title)) continue;
+    if (isJunkListing(title, rawJpName, setName)) continue;
 
     // Reject conflicting card number if listing specifies another card's fraction
     if (checkCardNumberMatch(title, cardNumber) === "CONFLICT") continue;
@@ -2418,6 +2438,7 @@ async function fetchPriceChartingData(
           coreTokens,
           name,
           cleanNum,
+          setName,
           usdToIdr
         );
         if (parsed.length > 0) {
@@ -2558,8 +2579,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v28 so decoded "&amp;" PriceCharting URLs & Google fallback refresh all Tag Team / "&" cards!
-  const cacheKey = `v28|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v29 so Jumbo/Oversized & Metal cards no longer get filtered out by JUNK_LOT_REGEX
+  const cacheKey = `v29|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
@@ -2623,6 +2644,7 @@ export async function GET(req: NextRequest) {
         coreTokens,
         jpName,
         number,
+        setName,
         usdToIdr
       ),
       fetchDirectEbaySoldHtml(
@@ -2632,6 +2654,7 @@ export async function GET(req: NextRequest) {
         coreTokens,
         jpName,
         number,
+        setName,
         usdToIdr
       ),
       fetchPriceChartingData(
