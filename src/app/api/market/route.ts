@@ -1832,11 +1832,18 @@ function selectBestPriceChartingUrl(
 
   const cleanNum = cleanNumber(cardNumber);
   const shortNum = (cleanNum.split("/")[0] || "").replace(/^0+/, "");
+  const importantTwoLetter = new Set(["ex", "gx", "xy", "bw", "dp", "sv", "sm", "op"]);
   const setTokens = (setName || "")
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
-    .filter((t) => t.length >= 3 && !["pokemon", "card", "the", "and"].includes(t));
+    .filter(
+      (t) =>
+        (t.length >= 3 || importantTwoLetter.has(t)) &&
+        !["pokemon", "card", "cards", "the", "and", "set", "base", "pack", "promo", "promos"].includes(
+          t
+        )
+    );
 
   const seen = new Set<string>();
   let bestUrl: string | null = null;
@@ -1869,7 +1876,7 @@ function selectBestPriceChartingUrl(
     score += nameHits * 45;
     if (coreTokens.length > 0 && nameHits === 0) score -= 120;
 
-    // Card number match in slug (e.g. "-217", "-093", or "-op05-119")
+    // Card number match in slug (e.g. "-217", "-6", or "-op05-119")
     if (shortNum) {
       const escapedShort = shortNum.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const numRx = new RegExp(`(?:-|/)0*${escapedShort}(?:-|$)`);
@@ -1877,9 +1884,9 @@ function selectBestPriceChartingUrl(
       else score -= 40;
     }
 
-    // Set name keyword match
+    // Set name keyword match (higher weight so broad fallback queries still pick the exact right set!)
     for (const st of setTokens) {
-      if (slug.includes(st)) score += 20;
+      if (slug.includes(st)) score += 35;
     }
 
     if (score > bestScore) {
@@ -2164,42 +2171,57 @@ async function fetchPriceChartingData(
   try {
     const cleanNum = cleanNumber(number);
     const shortNum = cleanNum.split("/")[0];
+    const baseName = cleanCardName(name, number);
     const cleanSet = setName
-      .replace(/\(jp\)/gi, "")
+      .replace(/\((?:ocg\s*)?jp\)/gi, "")
       .replace(/^[A-Za-z]{1,4}\d{1,2}[a-zA-Z]?\s*:\s*/i, "")
       .replace(/^SM\s*-\s*/i, "")
-      .trim();
-    const searchQ = [
-      cleanCardName(name, number),
-      shortNum || cleanNum,
-      lang === "JP" ? "Japanese" : "",
-      cleanSet,
-    ]
-      .filter(Boolean)
-      .join(" ")
+      .replace(/[:&/()]/g, " ")
+      .replace(/\s+/g, " ")
       .trim();
 
-    const searchUrl = `https://www.pricecharting.com/search-products?q=${encodeURIComponent(
-      searchQ
-    )}&type=prices`;
+    const setWords = cleanSet.split(/\s+/).filter((w) => w && !/^\d+$/.test(w));
+    const shortSet = setWords.slice(0, 3).join(" ");
+    const langWord = lang === "JP" ? "Japanese" : "";
+
+    // 3-step query waterfall: PriceCharting search uses strict AND across every word,
+    // so long set names like "EX Trainer Kit 1: Latias & Latios" return 0 on Query 1,
+    // then match immediately on Query 2 ("Pikachu 6 EX Trainer Kit") or Query 3 ("Pikachu 6")!
+    const queryCandidates = Array.from(
+      new Set(
+        [
+          [baseName, shortNum || cleanNum, langWord, cleanSet].filter(Boolean).join(" ").trim(),
+          shortSet && shortSet !== cleanSet
+            ? [baseName, shortNum || cleanNum, langWord, shortSet].filter(Boolean).join(" ").trim()
+            : "",
+          [baseName, shortNum || cleanNum, langWord].filter(Boolean).join(" ").trim(),
+        ].filter(Boolean)
+      )
+    );
+
     const headers = {
       "User-Agent":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
       "Accept-Language": "en-US,en;q=0.9",
     };
 
-    const sRes = await fetch(searchUrl, {
-      headers,
-      signal: AbortSignal.timeout(5500),
-    });
-    if (!sRes.ok) return empty;
-    const sHtml = await sRes.text();
+    let productHtml = "";
+    for (const qCand of queryCandidates) {
+      const searchUrl = `https://www.pricecharting.com/search-products?q=${encodeURIComponent(
+        qCand
+      )}&type=prices`;
+      const sRes = await fetch(searchUrl, {
+        headers,
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => null);
+      if (!sRes || !sRes.ok) continue;
+      const sHtml = await sRes.text();
 
-    let productHtml = sHtml;
-    if (
-      !sHtml.includes('id="used_price"') &&
-      !sHtml.includes("completed-auctions")
-    ) {
+      if (sHtml.includes('id="used_price"') || sHtml.includes("completed-auctions")) {
+        productHtml = sHtml;
+        break;
+      }
+
       const prodUrl = selectBestPriceChartingUrl(
         sHtml,
         lang,
@@ -2207,15 +2229,19 @@ async function fetchPriceChartingData(
         cleanNum,
         setName
       );
-      if (!prodUrl) return empty;
+      if (!prodUrl) continue;
 
       const pRes = await fetch(prodUrl, {
         headers,
-        signal: AbortSignal.timeout(5500),
-      });
-      if (!pRes.ok) return empty;
-      productHtml = await pRes.text();
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => null);
+      if (pRes && pRes.ok) {
+        productHtml = await pRes.text();
+        break;
+      }
     }
+
+    if (!productHtml) return empty;
 
     const gradePrices: Record<string, number> = {};
     const extractPrice = (id: string) => {
@@ -2430,8 +2456,8 @@ export async function GET(req: NextRequest) {
   const rawPriceParam = Number(searchParams.get("rawPrice") || 0);
   const forceRefresh = searchParams.get("refresh") === "1";
 
-  // Bumped cache version to v24 (fast icon-only List Sold, zero extra SerpApi ebay_product quota usage)
-  const cacheKey = `v24|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
+  // Bumped cache version to v25 so 3-step PriceCharting fallback refreshes cards that previously returned 0 Sold
+  const cacheKey = `v25|${name.toLowerCase()}|${setName.toLowerCase()}|${number.toLowerCase()}|${lang}|${grade.toUpperCase()}`;
   const supabase = getSupabase();
 
   if (supabase && !forceRefresh) {
